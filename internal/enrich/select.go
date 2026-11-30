@@ -11,8 +11,11 @@ import (
 
 // Track is a library track chosen for enrichment.
 type Track struct {
-	ID     string
-	Path   string
+	ID   string
+	Path string
+	// Rel is Path from the music folder down ("Disco/x.mp3"), for naming the
+	// track to the owner; "" when Path is not under the music folder.
+	Rel    string
 	Artist string // from the XML; the file's own tags win when both exist
 	Title  string
 	// The library's own values, used for a field the file's tags leave empty
@@ -52,10 +55,22 @@ func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folde
 		if !IsGeneric(t.Genre) && strings.TrimSpace(t.Label) != "" && t.Year != 0 {
 			continue
 		}
-		out = append(out, Track{ID: t.TrackID, Path: loc.Path, Artist: t.Artist, Title: t.Name,
+		out = append(out, Track{ID: t.TrackID, Path: loc.Path, Rel: relativeTo(loc.Path, musicDir), Artist: t.Artist, Title: t.Name,
 			Genre: t.Genre, Label: t.Label, Year: t.Year})
 	}
 	return out
+}
+
+// relativeTo is path from dir down, or "" when path is not inside dir.
+func relativeTo(path, dir string) string {
+	if dir == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(dir, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return ""
+	}
+	return rel
 }
 
 // within reports whether path is dir or sits inside it. Both are folded the

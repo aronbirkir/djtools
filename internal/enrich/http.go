@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,40 @@ const (
 // once when it comes from the primary source; a Fallback stops asking a later
 // source that returns it.
 var ErrThrottled = errors.New("the service is rate-limiting or unavailable")
+
+// msgTimedOut is the whole cause given for a request that ran out of time.
+const msgTimedOut = "timed out"
+
+// transportError is a request that failed before any response came: nothing
+// listening, a timeout, a cancelled run. net/http reports these as a
+// *url.Error, whose text opens with the method and the whole URL, and the URL
+// holds the artist and the title being looked up. This keeps the cause and
+// leaves the request out: its text is msgTimedOut for a timeout and the
+// underlying error's otherwise, and it unwraps to that underlying error, so
+// errors.Is still finds a cancellation or a deadline.
+type transportError struct {
+	cause   error
+	timeout bool
+}
+
+func (e *transportError) Error() string {
+	if e.timeout {
+		return msgTimedOut
+	}
+	return e.cause.Error()
+}
+
+func (e *transportError) Unwrap() error { return e.cause }
+
+// withoutRequest takes the request out of err when it is a *url.Error (see
+// transportError); any other error is returned as it is.
+func withoutRequest(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	return &transportError{cause: urlErr.Err, timeout: urlErr.Timeout()}
+}
 
 // fetcher is the HTTP plumbing both sources share: requests are spaced at least
 // Interval apart, and a throttling response (429, or MusicBrainz's 503) is
@@ -77,9 +112,12 @@ func (f *fetcher) pace(ctx context.Context) error {
 }
 
 // get returns the body of a 200 response. A 401 is ErrUnauthorized, and
-// throttling that outlasts maxRetries is ErrThrottled. Any other
-// failure quotes the start of the response body, with every one of secrets
-// removed from it first, so credentials a server echoes back stay out of errors.
+// throttling that outlasts maxRetries is ErrThrottled. Any other status is an
+// error that gives the status and quotes the start of the response body, with
+// every one of secrets removed from it first, so credentials a server echoes
+// back stay out of errors. A request that gets no response is an error with a
+// short cause (see transportError). No error carries the request's URL: it
+// holds what is being looked up, and belongs in no message.
 func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]string, secrets ...string) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -90,7 +128,7 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, withoutRequest(err)
 		}
 		req.Header.Set("User-Agent", f.UserAgent)
 		for k, v := range header {
@@ -98,12 +136,12 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 		}
 		resp, err := f.Client.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, withoutRequest(err)
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 		resp.Body.Close()
 		if err != nil {
-			return nil, err
+			return nil, readError(err)
 		}
 		switch resp.StatusCode {
 		case http.StatusOK:
@@ -124,6 +162,17 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 	}
+}
+
+// readError is the error for a response whose body could not be read to the
+// end. A body cut off by the client's timeout is reported like any other
+// timeout.
+func readError(err error) error {
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return &transportError{cause: err, timeout: true}
+	}
+	return withoutRequest(err)
 }
 
 // retryDelay is how long to wait before retry number attempt+1: the server's

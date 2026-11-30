@@ -1,6 +1,7 @@
 package enrich
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/aronbirkir/djtools/internal/rekordbox"
@@ -50,6 +51,10 @@ func TestSelect(t *testing.T) {
 	if got[0].Path != "/music/a/generic.mp3" {
 		t.Errorf("Path = %q", got[0].Path)
 	}
+	// So does the path as the owner knows it, from the music folder down.
+	if want := filepath.Join("a", "generic.mp3"); got[0].Rel != want {
+		t.Errorf("Rel = %q, want %q", got[0].Rel, want)
+	}
 	// The library's values travel with the track.
 	src := c.Tracks[0]
 	if got[0].Genre != src.Genre || got[0].Label != src.Label || got[0].Year != src.Year {
@@ -86,5 +91,21 @@ func TestWithin(t *testing.T) {
 				t.Errorf("within(%q, %q) = %v, want %v", tc.path, tc.dir, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRelativeTo(t *testing.T) {
+	for _, tc := range []struct{ path, dir, want string }{
+		{"/music/Disco/x.mp3", "/music", filepath.Join("Disco", "x.mp3")},
+		{"/music/x.mp3", "/music/", "x.mp3"},
+		// Not under the folder: there is no relative name to show.
+		{"/elsewhere/x.mp3", "/music", ""},
+		{"/musical/x.mp3", "/music", ""},
+		{"/music", "/music", ""},
+		{"/music/x.mp3", "", ""},
+	} {
+		if got := relativeTo(tc.path, tc.dir); got != tc.want {
+			t.Errorf("relativeTo(%q, %q) = %q, want %q", tc.path, tc.dir, got, tc.want)
+		}
 	}
 }

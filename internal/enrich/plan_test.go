@@ -611,3 +611,63 @@ func TestBuildCapsAnApproximateMatchAtMedium(t *testing.T) {
 		t.Errorf("a weak approximate match: entries %+v, skipped %v", p.Entries, p.Skipped)
 	}
 }
+
+// A skipped or failed track is named as the owner knows it, from the music
+// folder down; the whole path stays in the plan for the steps that open files.
+func TestBuildNamesSkipsAndFailuresRelativeToTheMusicFolder(t *testing.T) {
+	dir := t.TempDir()
+	missing := Track{Path: filepath.Join(dir, "Disco", "missing.mp3"), Rel: filepath.Join("Disco", "missing.mp3")}
+	failing := Track{Path: filepath.Join(dir, "failing.mp3"), Rel: "failing.mp3"}
+	writeMP3(t, failing.Path, testArtist, testTitle, Fields{})
+	// A track from outside the music folder has no relative name.
+	outside := Track{Path: filepath.Join(dir, "outside.mp3")}
+
+	p, err := Build(context.Background(), []Track{missing, failing, outside}, &fakeSource{err: errors.New("network down")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Skipped) != 2 || len(p.Failed) != 1 {
+		t.Fatalf("skipped %+v, failed %+v; want two skips and one failure", p.Skipped, p.Failed)
+	}
+	for _, tc := range []struct {
+		track Track
+		name  string
+	}{
+		{failing, failing.Rel},
+		{missing, missing.Rel},
+		{outside, outside.Path},
+	} {
+		found := false
+		for _, got := range append(append([]Skip(nil), p.Skipped...), p.Failed...) {
+			if got.Path == tc.track.Path {
+				found = true
+				if got.Name != tc.name {
+					t.Errorf("the skip for %s is named %q, want %q", tc.track.Path, got.Name, tc.name)
+				}
+				// The reason does not repeat where the file is either.
+				if strings.Contains(got.Reason, dir) {
+					t.Errorf("the reason carries the folder: %q", got.Reason)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no skip carries the path %s: %+v %+v", tc.track.Path, p.Skipped, p.Failed)
+		}
+	}
+	var buf strings.Builder
+	if err := Summary(&buf, p); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the lists as printed:\n%s", buf.String())
+	for _, want := range []string{"  " + missing.Rel + ": " + ReasonUnreadable, "  " + failing.Rel + ": " + ReasonLookupFailed} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("the summary lacks %q:\n%s", want, buf.String())
+		}
+	}
+	if strings.Contains(buf.String(), missing.Path) || strings.Contains(buf.String(), failing.Path) {
+		t.Errorf("the summary shows a whole path for a track under the music folder:\n%s", buf.String())
+	}
+	if got := strings.Count(buf.String(), dir); got != 1 {
+		t.Errorf("the folder appears %d times, want once, for the track outside the music folder:\n%s", got, buf.String())
+	}
+}

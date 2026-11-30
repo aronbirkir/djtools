@@ -1143,3 +1143,28 @@ func TestThePaceNoteComesBeforeTheFirstLookup(t *testing.T) {
 		t.Errorf("the note is on stdout, or stderr carries the token:\n%s\n%s", out, errOut)
 	}
 }
+
+// The whole run: a track that is skipped and one whose lookup fails are listed
+// by their path under the music folder, not by where that folder is.
+func TestTheSummaryNamesTracksFromTheMusicFolderDown(t *testing.T) {
+	c, src := newCollection(t)
+	src.results = nil // the strong track finds nothing
+	src.failing = map[Query]error{{Artist: mediumArtist, Title: "Medium Track"}: errors.New("network down")}
+	cfg := c.config()
+	cfg.dryRun = true
+	code, out, errOut := run(t, cfg, src, "")
+	if code != exitPartial {
+		t.Fatalf("exit %d, want %d: %s", code, exitPartial, errOut)
+	}
+	for _, want := range []string{
+		"  " + filepath.Base(c.strong) + ": " + ReasonNoResults,
+		"  " + filepath.Base(c.medium) + ": " + ReasonLookupFailed,
+	} {
+		if !oneLine(out, want) && !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, c.music) {
+		t.Errorf("stdout shows where the music folder is (%s):\n%s", c.music, out)
+	}
+}

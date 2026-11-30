@@ -4,14 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// Skip is a track left alone, and why. Name is the file path.
-type Skip struct{ Name, Reason string }
+// Skip is a track left alone, and why.
+type Skip struct {
+	// Name is the track as it is shown: its path from the music folder down
+	// (Track.Rel), or the whole path when it is not under that folder.
+	Name   string
+	Reason string
+	// Path is the file's whole path, for the steps that open the file.
+	Path string
+}
 
 // Reasons a track is skipped or fails. Callers append detail after a colon.
 const (
@@ -104,13 +112,14 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(Progre
 				progress(Progress{Done: i + 1, Total: len(tracks), Track: name, Status: status, LookedUp: lookedUp})
 			}
 		}
+		shown := firstNonEmpty(t.Rel, t.Path)
 		skip := func(reason string) {
-			p.Skipped = append(p.Skipped, Skip{t.Path, reason})
+			p.Skipped = append(p.Skipped, Skip{Name: shown, Reason: reason, Path: t.Path})
 			report(reason)
 		}
 		tags, err := readFile(t.Path)
 		if err != nil {
-			skip(ReasonUnreadable + ": " + err.Error())
+			skip(ReasonUnreadable + ": " + readCause(err))
 			continue
 		}
 		q := Query{
@@ -141,7 +150,7 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(Progre
 			case errors.Is(err, ErrCacheWrite):
 				return p, err
 			}
-			failed := Skip{t.Path, ReasonLookupFailed + ": " + err.Error()}
+			failed := Skip{Name: shown, Reason: ReasonLookupFailed + ": " + err.Error(), Path: t.Path}
 			p.Failed = append(p.Failed, failed)
 			report(failed.Reason)
 			if errors.Is(err, ErrThrottled) {
@@ -188,6 +197,16 @@ func capped(m Match) Band {
 		return BandMedium
 	}
 	return m.Band
+}
+
+// readCause is why a file could not be read, without the file's path: the
+// line it goes on names the file already.
+func readCause(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err.Error()
+	}
+	return err.Error()
 }
 
 // matchStatus is the progress status of a match that is used: its band and,

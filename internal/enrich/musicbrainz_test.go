@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
@@ -778,4 +779,118 @@ func TestMusicBrainzTriesTheTitleWithoutItsBrackets(t *testing.T) {
 	if _, err := m.Lookup(context.Background(), bare); err != nil || !reflect.DeepEqual(*seen, []string{second}) {
 		t.Errorf("no brackets: queries %v, err %v; want only %v", *seen, err, second)
 	}
+}
+
+// secretWords are an artist and a title no error text may repeat: they are in
+// the request's query string, which a transport error would quote in full.
+var secretWords = Query{Artist: "Zyxartist", Title: "Qwvtitle"}
+
+// noLeak fails when the text of a lookup error quotes the request.
+func noLeak(t *testing.T, what, text string) {
+	t.Helper()
+	lower := strings.ToLower(text)
+	for _, banned := range []string{secretWords.Artist, secretWords.Title, testToken, "http://", "https://", "?", mbParamQuery + "=", paramArtist + "=", paramTrack + "="} {
+		if strings.Contains(lower, strings.ToLower(banned)) {
+			t.Errorf("%s: the text carries %q: %s", what, banned, text)
+		}
+	}
+	if strings.ContainsFunc(text, unicode.IsControl) {
+		t.Errorf("%s: the text carries a control character: %q", what, text)
+	}
+}
+
+// A request that fails before any response (nothing listening, a timeout) is
+// reported by its source and a short cause. The request's URL, which holds the
+// artist and the title, is not part of it.
+func TestTransportErrorsNameTheSourceAndTheCauseButNotTheRequest(t *testing.T) {
+	// Nothing listens here any more: the connection is refused.
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	d := NewDiscogs(testToken, gone.URL)
+	mb := NewMusicBrainz(gone.URL)
+	for _, src := range []Source{d, mb} {
+		_, err := src.Lookup(context.Background(), secretWords)
+		if err == nil {
+			t.Fatalf("%s: no error from a server that is gone", src.Name())
+		}
+		noLeak(t, src.Name(), err.Error())
+		if !strings.HasPrefix(err.Error(), src.Name()+": ") || len(err.Error()) <= len(src.Name()+": ") {
+			t.Errorf("%s: err = %q; want the source and then a cause", src.Name(), err)
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			t.Errorf("%s: the error still wraps a *url.Error, whose text is the whole request: %v", src.Name(), urlErr)
+		}
+	}
+
+	// A timeout is said in two words, and is still a deadline's error.
+	hanging, _ := newHangingMB(t)
+	_, err := hanging.Lookup(context.Background(), secretWords)
+	if want := SourceMusicBrainz + ": " + msgTimedOut; err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, ErrThrottled) {
+		t.Errorf("err = %v; want it to remain a deadline's error and nothing else", err)
+	}
+
+	// A cancelled run is still recognised as one.
+	ctx, cancel := context.WithCancel(context.Background())
+	waiting, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		<-r.Context().Done()
+	})
+	_, err = waiting.Lookup(ctx, secretWords)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+	if err != nil {
+		noLeak(t, "cancelled", err.Error())
+	}
+}
+
+// The same holds where the error is printed: the failed-lookup line, the
+// progress line and the reason a source is switched off.
+func TestLookupFailuresArePrintedWithoutTheRequest(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, "Tag Artist", "Tag Title", Fields{})
+	var seen []Progress
+	p, err := Build(context.Background(), []Track{{Path: path, Rel: "t.mp3"}}, NewDiscogs(testToken, gone.URL),
+		func(pr Progress) { seen = append(seen, pr) })
+	if err != nil || len(p.Failed) != 1 || len(seen) != 1 {
+		t.Fatalf("err %v, plan %+v, progress %+v", err, p, seen)
+	}
+	var summary strings.Builder
+	if err := Summary(&summary, p); err != nil {
+		t.Fatal(err)
+	}
+	line := progressLine(seen[0])
+	t.Logf("as printed:\n%s\n%s", summary.String(), line)
+	for what, text := range map[string]string{"summary": summary.String(), "progress": seen[0].Status} {
+		for _, banned := range []string{testToken, "http://", "Tag+Artist", "Tag%20Artist", "Tag+Title", paramArtist + "=", paramTrack + "="} {
+			if strings.Contains(text, banned) {
+				t.Errorf("%s carries %q:\n%s", what, banned, text)
+			}
+		}
+		if !strings.Contains(text, ReasonLookupFailed+": "+SourceDiscogs+": ") {
+			t.Errorf("%s does not say which source failed:\n%s", what, text)
+		}
+	}
+
+	// A later source that keeps timing out is switched off with a reason that
+	// says so, and no more.
+	hanging, _ := newHangingMB(t)
+	chain := &Fallback{Sources: []Source{&fakeSource{name: SourceDiscogs}, hanging}}
+	for i := 0; i < maxFallbackFailures; i++ {
+		if _, err := chain.Lookup(context.Background(), secretWords); err != nil {
+			t.Fatal(err)
+		}
+	}
+	off := chain.SwitchedOff()
+	if len(off) != 1 || !strings.HasSuffix(off[0].Reason, SourceMusicBrainz+": "+msgTimedOut) {
+		t.Fatalf("switched off %+v; want %s, the reason ending in %q", off, SourceMusicBrainz, msgTimedOut)
+	}
+	noLeak(t, "switch-off reason", off[0].Reason)
+	t.Logf("switch-off reason: %s", off[0].Reason)
 }
