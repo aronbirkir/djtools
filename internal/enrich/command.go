@@ -24,6 +24,10 @@ const (
 // interrupted run loses at most this many.
 const saveEvery = 25
 
+// cacheFileName is the lookup cache's name when --cache is not given. It then
+// sits next to the XML, so a rerun from any directory finds it again.
+const cacheFileName = "enrich-cache.json"
+
 type config struct {
 	xmlPath, musicDir, folder string
 	limit                     int
@@ -38,10 +42,10 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	fs.StringVar(&cfg.xmlPath, "xml", "rekordbox.xml", "rekordbox XML export")
 	fs.StringVar(&cfg.musicDir, "music", "music", "music folder")
 	fs.StringVar(&cfg.folder, "folder", "", "only tracks under this folder")
-	fs.IntVar(&cfg.limit, "limit", 0, "look at no more than this many tracks (0 means all)")
+	fs.IntVar(&cfg.limit, "limit", 0, "look at no more than this many tracks; counts the tracks selected from the XML, before their files are read (0 means all)")
 	fs.BoolVar(&cfg.dryRun, "dry-run", false, "show the plan, change nothing")
 	fs.BoolVar(&cfg.yes, "yes", false, "skip the confirmation prompt")
-	cachePath := fs.String("cache", "enrich-cache.json", "lookup cache file")
+	cacheFlag := fs.String("cache", "", "lookup cache `file` (default "+cacheFileName+" next to the --xml file)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dj enrich [flags]")
 		fmt.Fprintf(stderr, "needs a Discogs personal token in $%s\n", TokenEnv)
@@ -63,7 +67,7 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		fmt.Fprintf(stderr, "dj enrich: %s is not set; create a token at discogs.com/settings/developers\n", TokenEnv)
 		return exitStopped
 	}
-	cache, err := LoadCache(*cachePath)
+	cache, err := LoadCache(cachePath(*cacheFlag, cfg.xmlPath))
 	if err != nil {
 		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
 		return exitStopped
@@ -98,6 +102,15 @@ func interruptContext(parent context.Context) (context.Context, context.CancelFu
 		stop()
 	}()
 	return ctx, stop
+}
+
+// cachePath is the cache file to use: the one asked for, or cacheFileName in
+// the XML's folder.
+func cachePath(flagValue, xmlPath string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return filepath.Join(filepath.Dir(xmlPath), cacheFileName)
 }
 
 // execute is Run after flags and credentials: it takes the source as a

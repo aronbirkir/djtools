@@ -19,7 +19,7 @@ usage: dj <command> [flags]
 commands:
   prune   move audio files that are no longer in the rekordbox library to the Trash
   rename  rename MP3 files from their ID3 tags
-  enrich  fill missing genre, label and year from Discogs and MusicBrainz
+  enrich  fill missing genre, label and year from Discogs
 
 Run "dj <command> --help" for a command's flags.
 `)

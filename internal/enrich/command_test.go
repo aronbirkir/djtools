@@ -228,3 +228,35 @@ func TestRunRejectsStrayArguments(t *testing.T) {
 		t.Errorf("exit %d", code)
 	}
 }
+
+func TestTheCacheDefaultsToSittingNextToTheXML(t *testing.T) {
+	t.Setenv(TokenEnv, "x")
+	dir := t.TempDir()
+	xml := filepath.Join(dir, "rekordbox.xml")
+	// No tracks, so the run makes no lookups.
+	if err := os.WriteFile(xml, []byte(`<DJ_PLAYLISTS><COLLECTION Entries="0"></COLLECTION></DJ_PLAYLISTS>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--dry-run", "--xml", xml, "--music", dir}
+	var o, e bytes.Buffer
+	if code := Run(args, &o, &e, strings.NewReader("")); code != exitOK {
+		t.Fatalf("exit %d: %s", code, e.String())
+	}
+
+	// A corrupt file where the cache should be shows which file Run opens.
+	beside := filepath.Join(dir, cacheFileName)
+	if err := os.WriteFile(beside, []byte("not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.Reset()
+	if code := Run(args, &o, &e, strings.NewReader("")); code != exitStopped || !strings.Contains(e.String(), beside) {
+		t.Errorf("exit %d, stderr %q; want the cache next to the XML (%s) to be read", code, e.String(), beside)
+	}
+
+	// --cache still chooses another file.
+	e.Reset()
+	other := filepath.Join(t.TempDir(), "other.json")
+	if code := Run(append(args, "--cache", other), &o, &e, strings.NewReader("")); code != exitOK {
+		t.Errorf("exit %d with --cache: %s", code, e.String())
+	}
+}
