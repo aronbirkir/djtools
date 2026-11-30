@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,13 +18,25 @@ import (
 	"unicode"
 )
 
-// recordingFixture is the response shape the MusicBrainz documentation
-// describes; it has not been compared with a live response.
+// recordingFixture has the shape of a live recording search response, as seen
+// on 2026-11-30: each recording carries exactly the keys in mbLiveKeys, and so
+// neither genres nor tags. The values are made up. What sits inside releases
+// was not recorded and is not read, so it is left empty here.
 const recordingFixture = `{"recordings":[
- {"title":"Test Track","artist-credit":[{"name":"Test Artist","joinphrase":" feat. "},{"name":"Guest","joinphrase":""}],
-  "first-release-date":"2015-03-02","genres":[{"name":"tech house","count":2},{"name":"deep house","count":4}]},
- {"title":"Test Track (Live)","artist-credit":[{"name":"Test Artist","joinphrase":""}],"first-release-date":""}
+ {"id":"00000000-0000-4000-8000-000000000001","score":100,"artist-credit-id":"00000000-0000-4000-8000-0000000000a1",
+  "title":"Test Track","length":245000,"video":null,"disambiguation":"",
+  "artist-credit":[{"name":"Test Artist","joinphrase":" feat. "},{"name":"Guest"}],
+  "first-release-date":"2015-03-02","releases":[]},
+ {"id":"00000000-0000-4000-8000-000000000002","score":87,"artist-credit-id":"00000000-0000-4000-8000-0000000000a2",
+  "title":"Test Track (Live)","length":301000,"video":null,"disambiguation":"live",
+  "artist-credit":[{"name":"Test Artist"}],
+  "first-release-date":"","releases":[]}
 ]}`
+
+// mbLiveKeys are the keys a recording had in the live response: what the
+// service sent, written out here, not a copy of what mbRecording reads.
+var mbLiveKeys = []string{"artist-credit", "artist-credit-id", "disambiguation", "first-release-date",
+	"id", "length", "releases", "score", "title", "video"}
 
 const noRecordings = `{"recordings":[]}`
 
@@ -41,9 +55,10 @@ func TestMusicBrainzParsesRecordings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Genres come most-voted first, capitalised like Discogs styles.
+	// The live search gives a title, the credited artists and a date: no
+	// genres, no styles, no label.
 	want := []Candidate{
-		{Source: SourceMusicBrainz, Artist: "Test Artist feat. Guest", Title: "Test Track", Styles: []string{"Deep House", "Tech House"}, Year: 2015},
+		{Source: SourceMusicBrainz, Artist: "Test Artist feat. Guest", Title: "Test Track", Year: 2015},
 		{Source: SourceMusicBrainz, Artist: "Test Artist", Title: "Test Track (Live)"},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -51,6 +66,36 @@ func TestMusicBrainzParsesRecordings(t *testing.T) {
 	}
 	if m.Name() != SourceMusicBrainz {
 		t.Errorf("Name() = %q, want %q", m.Name(), SourceMusicBrainz)
+	}
+}
+
+// The fixture must stay in the shape that was seen, or the test above pins
+// something the service does not send.
+func TestTheRecordingFixtureHasTheLiveShape(t *testing.T) {
+	var r struct {
+		Recordings []map[string]json.RawMessage `json:"recordings"`
+	}
+	if err := json.Unmarshal([]byte(recordingFixture), &r); err != nil || len(r.Recordings) == 0 {
+		t.Fatalf("the fixture does not parse: %v", err)
+	}
+	for i, rec := range r.Recordings {
+		var keys []string
+		for key := range rec {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		if !reflect.DeepEqual(keys, mbLiveKeys) {
+			t.Errorf("recording %d has the keys %v, want %v", i, keys, mbLiveKeys)
+		}
+	}
+}
+
+// So from a live response MusicBrainz can add a year and nothing else.
+func TestMusicBrainzSuppliesOnlyTheYear(t *testing.T) {
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(recordingFixture)) })
+	p := buildOne(t, Fields{}, m)
+	if len(p.Entries) != 1 || p.Entries[0].New != (Fields{Year: "2015"}) || p.Entries[0].Source != SourceMusicBrainz {
+		t.Errorf("entries %+v, skipped %v; want only the year proposed, from %s", p.Entries, p.Skipped, SourceMusicBrainz)
 	}
 }
 
@@ -450,7 +495,8 @@ func TestMusicBrainzBroadGenreFillsAnEmptyGenre(t *testing.T) {
 	}
 }
 
-// Search results may carry tags instead of genres (unverified either way).
+// The live search carried neither genres nor tags; should a response carry
+// tags and no genres, they are read the same way.
 func TestMusicBrainzReadsTagsWhenThereAreNoGenres(t *testing.T) {
 	for name, votes := range map[string]string{
 		"no genres":    `"tags":[{"name":"deep house","count":3}]`,

@@ -686,7 +686,8 @@ func TestDryRunFallsBackToMusicBrainz(t *testing.T) {
 	})
 	mb, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
 		mbCalls++
-		fmt.Fprintf(w, `{"recordings":[{"title":%q,"artist-credit":[{"name":%q}],"first-release-date":"2001-05-01","genres":[{"name":"techno","count":2}]}]}`,
+		// As the live search answers: no genres and no tags.
+		fmt.Fprintf(w, `{"recordings":[{"title":%q,"artist-credit":[{"name":%q}],"first-release-date":"2001-05-01"}]}`,
 			mbTitle, mediumArtist)
 	})
 	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
@@ -713,8 +714,8 @@ func TestDryRunFallsBackToMusicBrainz(t *testing.T) {
 		if !strings.Contains(strongRow, SourceDiscogs) || !strings.Contains(strongRow, "Strong Label") {
 			t.Errorf("%s: the Discogs row is %q:\n%s", when, strongRow, out)
 		}
-		// MusicBrainz has no label to give, and its title matched: strong.
-		for _, want := range []string{SourceMusicBrainz, BandStrong.String() + " 1.00", "Techno", "2001"} {
+		// MusicBrainz has only a year to give, and its title matched: strong.
+		for _, want := range []string{SourceMusicBrainz, BandStrong.String() + " 1.00", "2001"} {
 			if !strings.Contains(mediumRow, want) {
 				t.Errorf("%s: the MusicBrainz row lacks %q: %q\n%s", when, want, mediumRow, out)
 			}

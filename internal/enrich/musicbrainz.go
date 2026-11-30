@@ -117,8 +117,8 @@ func lucene(s string) string {
 // kinds apart, so they are told apart here: these go to Candidate.Genres, which
 // may only fill an empty genre, and every other name to Candidate.Styles, which
 // may replace a generic one. Names are compared lower-cased. "house" is not
-// here on purpose: it is a style. Extend the set from what a real dry run
-// proposes.
+// here on purpose: it is a style. The live recording search (2026-11-30) sent
+// neither genres nor tags, so for now nothing reaches this set.
 var mbBroadGenres = map[string]bool{
 	"electronic":  true,
 	"rock":        true,
@@ -161,13 +161,14 @@ type mbVote struct {
 	Count *int   `json:"count"`
 }
 
-// mbRecording is one search hit. The response shape (recordings[] with title,
-// artist-credit[], first-release-date, and genres[] or tags[] of name and
-// count) is taken from the MusicBrainz documentation as recalled when this was
-// planned; it is unconfirmed against a live response. In particular it is
-// unverified whether search results carry genres, tags, both or neither, so
-// tags are read when there are no genres. If neither is there, MusicBrainz
-// supplies only the year.
+// mbRecording is one search hit. The response shape was confirmed against a
+// live response on 2026-11-30: recordings[], each with title, artist-credit[]
+// (name and an optional joinphrase) and first-release-date, beside keys that
+// are not read (id, score, length, video, disambiguation, artist-credit-id,
+// releases). The recording search returned no genres and no tags, so
+// MusicBrainz supplies only the year. Both are still read when a response
+// carries them, tags when there are no genres, in case another query or a
+// later version of the service sends them.
 type mbRecording struct {
 	Title        string `json:"title"`
 	ArtistCredit []struct {

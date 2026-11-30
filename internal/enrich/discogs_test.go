@@ -20,6 +20,12 @@ const searchFixture = `{"results":[
  {"title":"no separator here","year":"2001"}
 ]}`
 
+// liveSearchSample is a live search response of 2026-11-30, trimmed to one
+// result and the keys that are read; pagination's contents are left out.
+const liveSearchSample = `{"pagination":{},"results":[
+ {"title":"Disclosure (3) - Latch","year":"2013","label":["Universal Music"],"genre":["Electronic"],"style":["House","UK Garage"]}
+]}`
+
 const testToken = "test-token"
 
 // recordSleeps replaces f's sleep with one that only notes the durations.
@@ -55,6 +61,27 @@ func TestDiscogsLookupParsesResults(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("candidates =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// Discogs numbers artists that share a name: "Disclosure (3)". The number
+// must not cost the match.
+func TestDiscogsParsesTheLiveSampleAndMatchesANumberedArtist(t *testing.T) {
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(liveSearchSample))
+	})
+	q := Query{Artist: "Disclosure", Title: "Latch"}
+	got, err := d.Lookup(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Candidate{{Source: SourceDiscogs, Artist: "Disclosure (3)", Genres: []string{"Electronic"},
+		Styles: []string{"House", "UK Garage"}, Label: "Universal Music", Year: 2013}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("candidates =\n%+v\nwant\n%+v", got, want)
+	}
+	if m, ok := Rank(q, got); !ok || m.Band != BandStrong {
+		t.Errorf("match = %+v (found %v); want %q to be a %s match for %q", m, ok, want[0].Artist, BandStrong, q.Artist)
 	}
 }
 

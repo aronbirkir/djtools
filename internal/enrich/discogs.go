@@ -79,11 +79,12 @@ func (d *Discogs) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	return parseDiscogs(body)
 }
 
-// discogsResult is one search hit. The response shape is taken from the Discogs
-// API documentation and is yet to be confirmed against a live response.
+// discogsResult is one search hit. The response shape was confirmed against a
+// live response on 2026-11-30: results[], each with title ("Artist - Release"),
+// year, label[], genre[] and style[], beside keys that are not read.
 type discogsResult struct {
 	Title string          `json:"title"`
-	Year  json.RawMessage `json:"year"` // a string in the docs; tolerate a number
+	Year  json.RawMessage `json:"year"` // a string in the live response; tolerate a number
 	Label []string        `json:"label"`
 	Genre []string        `json:"genre"`
 	Style []string        `json:"style"`
