@@ -84,6 +84,9 @@ func score(q Query, c Candidate) float64 {
 // similarity is the Jaccard similarity of the two strings' word sets, after
 // lower-casing and dropping brackets, "feat." tails and punctuation.
 func similarity(a, b string) float64 {
+	if x := strings.ToLower(strings.TrimSpace(a)); x != "" && x == strings.ToLower(strings.TrimSpace(b)) {
+		return 1 // covers names with no words in them, such as "!!!"
+	}
 	sa, sb := wordSet(a), wordSet(b)
 	if len(sa) == 0 || len(sb) == 0 {
 		return 0
@@ -97,9 +100,15 @@ func similarity(a, b string) float64 {
 	return float64(inter) / float64(len(sa)+len(sb)-inter)
 }
 
+// wordSet falls back to keeping bracketed text when dropping it leaves nothing,
+// so a title like "(Intro)" still has words to compare.
 func wordSet(s string) map[string]bool {
+	words := tokens(s, true)
+	if len(words) == 0 {
+		words = tokens(s, false)
+	}
 	set := map[string]bool{}
-	for _, w := range tokens(s) {
+	for _, w := range words {
 		set[w] = true
 	}
 	return set
@@ -117,7 +126,7 @@ var (
 // the same name) agree. Featuring tails and brackets go first, then apostrophes
 // and dots are deleted inside words ("Don't" is "dont", "M.I.A." is "mia") and
 // any other punctuation separates words.
-func tokens(s string) []string {
+func tokens(s string, stripBrackets bool) []string {
 	s = strings.ToLower(norm.NFD.String(s))
 	s = strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Mn, r) {
@@ -125,7 +134,9 @@ func tokens(s string) []string {
 		}
 		return r
 	}, s)
-	s = bracketed.ReplaceAllString(s, " ")
+	if stripBrackets {
+		s = bracketed.ReplaceAllString(s, " ")
+	}
 	s = featuring.ReplaceAllString(s, "")
 	s = strings.Map(func(r rune) rune {
 		switch {

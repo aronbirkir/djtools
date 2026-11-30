@@ -24,6 +24,12 @@ func TestSimilarity(t *testing.T) {
 		{"apostrophe deleted", "Don't Stop", "Dont Stop", 1},
 		{"curly apostrophe deleted", "Don\u2019t Stop", "Dont Stop", 1},
 		{"dots deleted", "M.I.A.", "MIA", 1},
+		{"all-bracket string matches itself", "(Intro)", "(Intro)", 1},
+		{"square-bracket string matches itself", "[Untitled]", "[Untitled]", 1},
+		{"punctuation-only string matches itself", "!!!", "!!!", 1},
+		{"identical up to case and padding with no tokens", " !!! ", "!!!", 1},
+		{"different all-bracket strings differ", "(Intro)", "(Outro)", 0},
+		{"empty never matches empty", "", "", 0},
 		{"feat. without following space", "Disclosure feat.Sam Smith", "Disclosure", 1},
 	}
 	for _, tc := range tests {
@@ -55,6 +61,14 @@ func TestRankBands(t *testing.T) {
 				t.Errorf("band = %v (ok=%v), want %v", m.Band, ok, tc.want)
 			}
 		})
+	}
+}
+
+func TestRankMatchesTitleThatIsAllBrackets(t *testing.T) {
+	m, ok := Rank(Query{Artist: "Daft Punk", Title: "(Intro)"},
+		[]Candidate{{Artist: "Daft Punk", Title: "(Intro)"}})
+	if !ok || m.Band != BandStrong {
+		t.Errorf("band = %v score = %v (ok=%v), want strong", m.Band, m.Score, ok)
 	}
 }
 
