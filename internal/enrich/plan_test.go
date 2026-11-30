@@ -265,6 +265,53 @@ func TestBuildPrefersTheFilesOwnValues(t *testing.T) {
 	}
 }
 
+// libraryGenre is a specific genre the owner chose in rekordbox.
+const libraryGenre = "Deep Tech"
+
+func TestBuildKeepsTheLibrarysSpecificGenreOverTheFilesGenericOne(t *testing.T) {
+	// Label and year are complete too: nothing to do, and nothing to look up.
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, testArtist, testTitle, Fields{Genre: GenericGenres[1], Label: "L", Year: "2000"})
+	src := &fakeSource{results: map[Query][]Candidate{testQuery: {strongCandidate()}}}
+	p, err := Build(context.Background(), []Track{{Path: path, Genre: libraryGenre}}, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Unchanged != 1 || len(p.Entries) != 0 || src.calls != 0 {
+		t.Errorf("unchanged %d, entries %+v, lookups %d; want the track left alone without a lookup",
+			p.Unchanged, p.Entries, src.calls)
+	}
+
+	// With the label missing the track is looked up, but its genre stays.
+	p = buildTrack(t, Fields{Genre: GenericGenres[1], Year: "2000"}, Track{Genre: libraryGenre}, strongCandidate())
+	if len(p.Entries) != 1 {
+		t.Fatalf("entries = %d, skipped %v", len(p.Entries), p.Skipped)
+	}
+	e := p.Entries[0]
+	if e.New.Genre != "" || e.Old.Genre != libraryGenre {
+		t.Errorf("genre %q %s %q; want the library's %q kept", e.Old.Genre, arrow, e.New.Genre, libraryGenre)
+	}
+	if e.New.Label == "" {
+		t.Errorf("the missing label should still be proposed: %+v", e.New)
+	}
+}
+
+func TestBuildReplacesAGenreThatIsGenericInBothFileAndLibrary(t *testing.T) {
+	c := strongCandidate()
+	complete := Fields{Label: "L", Year: "2000"}
+	for name, tc := range map[string]struct{ file, library, wantOld string }{
+		"generic in both":             {GenericGenres[1], GenericGenres[0], GenericGenres[1]},
+		"blank file, generic library": {"", GenericGenres[0], GenericGenres[0]},
+	} {
+		file := complete
+		file.Genre = tc.file
+		p := buildTrack(t, file, Track{Genre: tc.library}, c)
+		if len(p.Entries) != 1 || p.Entries[0].New != (Fields{Genre: c.Styles[0]}) || p.Entries[0].Old.Genre != tc.wantOld {
+			t.Errorf("%s: want only the style proposed over %q: entries %+v skipped %v", name, tc.wantOld, p.Entries, p.Skipped)
+		}
+	}
+}
+
 func TestBuildTakesTheFirstStyleThatIsNotGeneric(t *testing.T) {
 	c := strongCandidate()
 	c.Styles = []string{GenericGenres[0], "Euro House"}

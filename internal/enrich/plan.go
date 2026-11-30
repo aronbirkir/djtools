@@ -140,17 +140,32 @@ func (p *Plan) sort() {
 
 // current is each field's effective value: the file's own when it has one,
 // otherwise the library's. A file with only an ID3v1 tag reads as empty, and
-// proposing to "fill" what the library already shows would be wrong.
+// proposing to "fill" what the library already shows would be wrong. Genre has
+// its own rule, effectiveGenre.
 func current(file Fields, t Track) Fields {
 	year := ""
 	if t.Year > 0 {
 		year = strconv.Itoa(t.Year)
 	}
 	return Fields{
-		Genre: firstNonEmpty(file.Genre, clean(t.Genre, true)),
+		Genre: effectiveGenre(file.Genre, clean(t.Genre, true)),
 		Label: firstNonEmpty(file.Label, clean(t.Label, true)),
 		Year:  firstNonEmpty(file.Year, year),
 	}
+}
+
+// effectiveGenre is the genre a track counts as having: the file's when that
+// says something, otherwise the library's when that does. A generic genre in
+// the file must not hide a specific one the owner chose in rekordbox. When both
+// are generic it is the file's, or the library's if the file has none.
+func effectiveGenre(file, library string) string {
+	switch {
+	case !IsGeneric(file):
+		return file
+	case !IsGeneric(library):
+		return library
+	}
+	return firstNonEmpty(file, library)
 }
 
 func needsWork(f Fields) bool {
