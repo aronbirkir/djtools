@@ -60,8 +60,10 @@ type Plan struct {
 // Most lookup errors are recorded in Failed and the run moves on. It stops
 // early, returning the plan so far together with the error, when carrying on is
 // pointless: ctx was cancelled (the context's error), the cache cannot be
-// written (ErrCacheWrite), or maxConsecutiveFailures lookups in a row failed
-// (ErrTooManyFailures). A cache hit is a success and ends such a row. When the
+// written (ErrCacheWrite), a source went on throttling through every retry
+// (ErrThrottled; that track is in Failed), or maxConsecutiveFailures lookups in
+// a row failed (ErrTooManyFailures). A cache hit is a success and ends such a
+// row. When the
 // source rejects the credentials it returns ErrUnauthorized and no plan.
 func Build(ctx context.Context, tracks []Track, src Source, progress func(done, total int)) (*Plan, error) {
 	p := &Plan{}
@@ -103,6 +105,9 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 				return p, err
 			}
 			p.Failed = append(p.Failed, Skip{t.Path, ReasonLookupFailed + ": " + err.Error()})
+			if errors.Is(err, ErrThrottled) {
+				return p, err
+			}
 			if failedInARow++; failedInARow >= maxConsecutiveFailures {
 				return p, fmt.Errorf("%w (%d); the last error: %v", ErrTooManyFailures, failedInARow, err)
 			}

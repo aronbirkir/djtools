@@ -263,3 +263,18 @@ func TestMusicBrainzCandidatesAreScoredOnTheTitleToo(t *testing.T) {
 		t.Errorf("best = %+v (found %v); want a weak match for another title by the same artist", m, ok)
 	}
 }
+
+func TestMusicBrainzGivesUpWithErrThrottledWhenAlwaysUnavailable(t *testing.T) {
+	calls := 0
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	_, err := m.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	if !errors.Is(err, ErrThrottled) {
+		t.Errorf("err = %v, want ErrThrottled", err)
+	}
+	if calls != maxRetries+1 {
+		t.Errorf("calls = %d, want %d", calls, maxRetries+1)
+	}
+}

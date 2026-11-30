@@ -102,7 +102,10 @@ func lookupSource(primary, fallback Source, cache *Cache) Source {
 
 // What execute tells the user when it stops early.
 const (
-	msgInterrupted = "interrupted; the lookups so far are saved"
+	// execute runs before Run saves the cache, so neither message may claim
+	// the lookups are saved already.
+	msgInterrupted = "interrupted; saving the lookups so far"
+	msgThrottled   = "try again later (the lookups so far are cached)"
 	msgNoWrites    = "writing tags is not available yet; re-run with --dry-run"
 )
 
@@ -170,7 +173,7 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 	})
 	if err != nil {
 		// A run that stops early still shows what it found.
-		if plan != nil && len(plan.Entries)+len(plan.Skipped)+len(plan.Failed) > 0 {
+		if plan != nil && len(plan.Entries)+len(plan.Skipped)+len(plan.Failed)+plan.Unchanged > 0 {
 			if err := Summary(stdout, plan); err != nil {
 				return fail(err)
 			}
@@ -178,8 +181,10 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 		switch {
 		case errors.Is(err, context.Canceled):
 			fmt.Fprintf(stderr, "dj enrich: %s\n", msgInterrupted)
+		case errors.Is(err, ErrThrottled):
+			fmt.Fprintf(stderr, "dj enrich: stopped: %v; %s\n", err, msgThrottled)
 		case errors.Is(err, ErrTooManyFailures):
-			fmt.Fprintf(stderr, "dj enrich: stopped: %v; the lookups so far are saved, re-run to retry the failures\n", err)
+			fmt.Fprintf(stderr, "dj enrich: stopped: %v; the lookups so far are cached, re-run to retry the failures\n", err)
 		case errors.Is(err, ErrCacheWrite):
 			fmt.Fprintf(stderr, "dj enrich: stopped: %v; further lookups could not be saved\n", err)
 		default:

@@ -427,6 +427,31 @@ func TestBuildStopsWhenTheCacheCannotBeWritten(t *testing.T) {
 	}
 }
 
+func TestBuildStopsAtOnceWhenTheSourceStaysThrottled(t *testing.T) {
+	tracks, queries := numbered(t, maxConsecutiveFailures+3)
+	src := &fakeSource{
+		results: map[Query][]Candidate{queries[0]: {strongCandidate()}},
+		failing: map[Query]error{},
+	}
+	// As a source returns it: wrapped under its own prefix.
+	for _, q := range queries[1:] {
+		src.failing[q] = fmt.Errorf("%s: %w", SourceDiscogs, ErrThrottled)
+	}
+	p, err := Build(context.Background(), tracks, src, nil)
+	if !errors.Is(err, ErrThrottled) {
+		t.Fatalf("err = %v, want ErrThrottled", err)
+	}
+	if errors.Is(err, ErrTooManyFailures) {
+		t.Errorf("err = %v; the run should stop on the throttling itself, not on a row of failures", err)
+	}
+	if src.calls != 2 {
+		t.Errorf("made %d lookups, want to stop at the first throttled one (the second)", src.calls)
+	}
+	if p == nil || len(p.Entries) != 1 || len(p.Failed) != 1 || p.Failed[0].Name != tracks[1].Path || !hasReason(p.Failed, ReasonLookupFailed) {
+		t.Errorf("want the partial plan: the first track's entry and the throttled track as failed, got %+v", p)
+	}
+}
+
 func TestBuildReturnsThePartialPlanWhenCancelled(t *testing.T) {
 	for name, cancelDuring := range map[string]int{"between lookups": 0, "during a lookup": 1} {
 		tracks, queries := numbered(t, 3)

@@ -209,6 +209,73 @@ func TestRepeatedLookupFailuresStopTheRun(t *testing.T) {
 	}
 }
 
+// The real chain, with Discogs answering 429 to everything.
+func TestThrottlingThatNeverClearsStopsTheRunAtTheFirstTrack(t *testing.T) {
+	c, _ := newCollection(t)
+	discogsCalls, mbCalls := 0, 0
+	discogs, slept := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		discogsCalls++
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	mb, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		mbCalls++
+		w.Write([]byte(`{"recordings":[]}`))
+	})
+	path := filepath.Join(t.TempDir(), cacheFileName)
+	cache := mustLoad(t, path)
+	cfg := c.config()
+	cfg.dryRun = true
+
+	code, out, errOut := run(t, cfg, lookupSource(discogs, mb, cache), "")
+	if code != exitStopped {
+		t.Errorf("exit %d, want %d", code, exitStopped)
+	}
+	// One track's worth of attempts and waits, not maxConsecutiveFailures'.
+	if discogsCalls != maxRetries+1 || len(*slept) != maxRetries || mbCalls != 0 {
+		t.Errorf("%d Discogs requests, %d waits and %d MusicBrainz requests; want %d, %d and 0",
+			discogsCalls, len(*slept), mbCalls, maxRetries+1, maxRetries)
+	}
+	if !strings.Contains(out, ReasonLookupFailed) {
+		t.Errorf("the plan so far, with the throttled track as failed, was not shown:\n%s", out)
+	}
+	if !oneLine(errOut, ErrThrottled.Error()) || !strings.Contains(errOut, msgThrottled) || !strings.Contains(errOut, SourceDiscogs) {
+		t.Errorf("stderr = %q; want one line naming %s, %q and %q", errOut, SourceDiscogs, ErrThrottled, msgThrottled)
+	}
+	if len(cache.Entries) != 0 {
+		t.Errorf("a throttled lookup left %d cache entries", len(cache.Entries))
+	}
+}
+
+func TestAStoppedRunWithOnlyCompleteTracksStillPrintsTheTotals(t *testing.T) {
+	c, src := newCollection(t)
+	cfg := c.config()
+	cfg.dryRun = true
+	// First a track whose file is complete though the library's entry is not,
+	// then one whose lookup is interrupted.
+	doc := `<DJ_PLAYLISTS><COLLECTION Entries="2">` +
+		trackXML("3", c.complete, "", "", 0) +
+		trackXML("1", c.strong, GenericGenres[0], "", 0) +
+		`</COLLECTION></DJ_PLAYLISTS>`
+	if err := os.WriteFile(c.xml, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src.before = func(Query) { cancel() }
+	src.err = context.Canceled
+	var o, e bytes.Buffer
+	if code := execute(ctx, cfg, src, &o, &e, strings.NewReader("")); code != exitStopped {
+		t.Errorf("exit %d, want %d", code, exitStopped)
+	}
+	var want bytes.Buffer
+	if err := Summary(&want, &Plan{Unchanged: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(o.String(), want.String()) {
+		t.Errorf("stdout lacks the totals %q:\n%s", want.String(), o.String())
+	}
+}
+
 func TestLimitAndFolderNarrowTheRun(t *testing.T) {
 	c, src := newCollection(t)
 	cfg := c.config()

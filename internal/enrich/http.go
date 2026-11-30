@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,11 @@ const (
 	// maxErrBody is how much of an error response's body goes into the error.
 	maxErrBody = 200
 )
+
+// ErrThrottled means a service went on answering with a throttling status
+// through every retry. The next lookup would meet the same wall after the same
+// waits, so a run stops on it at once.
+var ErrThrottled = errors.New("the service is rate-limiting requests")
 
 // fetcher is the HTTP plumbing both sources share: requests are spaced at least
 // Interval apart, and a throttling response (429, or MusicBrainz's 503) is
@@ -60,7 +66,8 @@ func (f *fetcher) pace(ctx context.Context) error {
 	return nil
 }
 
-// get returns the body of a 200 response. A 401 is ErrUnauthorized. Any other
+// get returns the body of a 200 response. A 401 is ErrUnauthorized, and
+// throttling that outlasts maxRetries is ErrThrottled. Any other
 // failure quotes the start of the response body, with every one of secrets
 // removed from it first, so credentials a server echoes back stay out of errors.
 func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]string, secrets ...string) ([]byte, error) {
@@ -95,7 +102,7 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 			return nil, ErrUnauthorized
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 			if attempt >= maxRetries {
-				return nil, fmt.Errorf("still throttled after %d retries (HTTP %d)", maxRetries, resp.StatusCode)
+				return nil, fmt.Errorf("%w: still throttled after %d retries (HTTP %d)", ErrThrottled, maxRetries, resp.StatusCode)
 			}
 			if err := f.Sleep(ctx, f.retryDelay(resp)); err != nil {
 				return nil, err

@@ -128,8 +128,8 @@ func TestDiscogsGivesUpWhenAlwaysRateLimited(t *testing.T) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
 	_, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
-	if err == nil || errors.Is(err, ErrUnauthorized) {
-		t.Errorf("err = %v, want a rate-limit error", err)
+	if !errors.Is(err, ErrThrottled) {
+		t.Errorf("err = %v, want ErrThrottled", err)
 	}
 	if calls != maxRetries+1 {
 		t.Errorf("calls = %d, want %d", calls, maxRetries+1)
