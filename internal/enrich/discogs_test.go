@@ -3,12 +3,15 @@ package enrich
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 const searchFixture = `{"results":[
@@ -17,15 +20,25 @@ const searchFixture = `{"results":[
  {"title":"no separator here","year":"2001"}
 ]}`
 
+const testToken = "test-token"
+
+// recordSleeps replaces f's sleep with one that only notes the durations.
+func recordSleeps(f *fetcher) *[]time.Duration {
+	slept := new([]time.Duration)
+	f.Sleep = func(_ context.Context, d time.Duration) error {
+		*slept = append(*slept, d)
+		return nil
+	}
+	return slept
+}
+
 func newTestDiscogs(t *testing.T, h http.HandlerFunc) (*Discogs, *[]time.Duration) {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	d := NewDiscogs("test-token", srv.URL)
-	slept := new([]time.Duration)
+	d := NewDiscogs(testToken, srv.URL)
 	d.Interval = 0
-	d.Sleep = func(x time.Duration) { *slept = append(*slept, x) }
-	return d, slept
+	return d, recordSleeps(&d.fetcher)
 }
 
 func TestDiscogsLookupParsesResults(t *testing.T) {
@@ -55,7 +68,7 @@ func TestDiscogsLookupSendsCredentialsAndQuery(t *testing.T) {
 	if _, err := d.Lookup(context.Background(), q); err != nil {
 		t.Fatal(err)
 	}
-	if got := gotReq.Header.Get("Authorization"); got != discogsAuthPrefix+"test-token" {
+	if got := gotReq.Header.Get("Authorization"); got != discogsAuthPrefix+testToken {
 		t.Errorf("Authorization = %q", got)
 	}
 	if got := gotReq.Header.Get("User-Agent"); got != UserAgent {
@@ -69,6 +82,12 @@ func TestDiscogsLookupSendsCredentialsAndQuery(t *testing.T) {
 	}
 	if got := gotReq.URL.Query().Get(paramTrack); got != q.Title {
 		t.Errorf("track param = %q", got)
+	}
+	if got := gotReq.URL.Query().Get(paramType); got != typeRelease {
+		t.Errorf("%s param = %q, want %q", paramType, got, typeRelease)
+	}
+	if got := gotReq.URL.Query().Get(paramPerPage); got != discogsPerPage {
+		t.Errorf("%s param = %q, want %q", paramPerPage, got, discogsPerPage)
 	}
 }
 
@@ -104,7 +123,7 @@ func TestDiscogsRetriesAfterRateLimit(t *testing.T) {
 
 func TestDiscogsGivesUpWhenAlwaysRateLimited(t *testing.T) {
 	calls := 0
-	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+	d, slept := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		w.WriteHeader(http.StatusTooManyRequests)
 	})
@@ -114,6 +133,14 @@ func TestDiscogsGivesUpWhenAlwaysRateLimited(t *testing.T) {
 	}
 	if calls != maxRetries+1 {
 		t.Errorf("calls = %d, want %d", calls, maxRetries+1)
+	}
+	// With no Retry-After header every retry waits RetryWait.
+	var want []time.Duration
+	for i := 0; i < maxRetries; i++ {
+		want = append(want, d.RetryWait)
+	}
+	if d.RetryWait <= 0 || !reflect.DeepEqual(*slept, want) {
+		t.Errorf("slept %v, want %v", *slept, want)
 	}
 }
 
@@ -167,7 +194,7 @@ func TestDiscogsErrorsDoNotLeakToken(t *testing.T) {
 		d := NewDiscogs(token, srv.URL)
 		d.Interval = 0
 		d.RetryWait = 0
-		d.Sleep = func(time.Duration) {}
+		recordSleeps(&d.fetcher)
 		_, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
 		srv.Close()
 		if err == nil || strings.Contains(err.Error(), token) {
@@ -181,5 +208,193 @@ func TestDiscogsErrorsDoNotLeakToken(t *testing.T) {
 	_, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
 	if err == nil || strings.Contains(err.Error(), token) {
 		t.Errorf("transport failure: err = %v", err)
+	}
+}
+
+func TestDiscogsRetriesServiceUnavailableLikeRateLimit(t *testing.T) {
+	calls := 0
+	d, slept := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte(searchFixture))
+	})
+	got, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	if err != nil || len(got) != 2 || calls != 2 {
+		t.Fatalf("got %d candidates after %d calls, err %v", len(got), calls, err)
+	}
+	if want := []time.Duration{d.RetryWait}; !reflect.DeepEqual(*slept, want) {
+		t.Errorf("slept %v, want %v", *slept, want)
+	}
+}
+
+func TestDiscogsPaceSleepsOnlyTheRestOfTheInterval(t *testing.T) {
+	d, slept := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"results":[]}`))
+	})
+	const interval, elapsed = time.Second, 400 * time.Millisecond
+	now := time.Unix(1000, 0)
+	d.Interval = interval
+	d.Now = func() time.Time { return now }
+	for i := 0; i < 2; i++ {
+		if _, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(elapsed)
+	}
+	if want := []time.Duration{interval - elapsed}; !reflect.DeepEqual(*slept, want) {
+		t.Errorf("slept %v, want %v", *slept, want)
+	}
+}
+
+func TestDiscogsResponseWithoutResultsIsAnError(t *testing.T) {
+	for _, body := range []string{`{}`, `{"message":"x"}`, `{"results":null}`} {
+		d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(body))
+		})
+		if got, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err == nil {
+			t.Errorf("body %s: got %v with no error; a response without results must not look like a no-match", body, got)
+		}
+	}
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"results":[]}`))
+	})
+	if got, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err != nil || len(got) != 0 {
+		t.Errorf("an empty results array is a valid no-match; got %v, %v", got, err)
+	}
+}
+
+func TestDiscogsSkipsLookupsWithoutArtistOrTitle(t *testing.T) {
+	calls := 0
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Write([]byte(searchFixture))
+	})
+	for _, q := range []Query{{Artist: "", Title: "T"}, {Artist: "A", Title: ""}, {Artist: " \t", Title: "T"}, {Artist: "A", Title: "  "}} {
+		if got, err := d.Lookup(context.Background(), q); got != nil || err != nil {
+			t.Errorf("Lookup(%+v) = %v, %v; want nil, nil", q, got, err)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("sent %d requests for queries with nothing to search for", calls)
+	}
+}
+
+func TestSleepReturnsAtOnceWhenTheContextIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	// The default sleep, as newFetcher installs it.
+	go func() { done <- newFetcher(0, 0).Sleep(ctx, 150*time.Millisecond) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(50 * time.Millisecond):
+		t.Error("the sleep ignored the cancelled context and waited the full duration")
+	}
+}
+
+func TestDiscogsStopsWhenTheRetryWaitIsCancelled(t *testing.T) {
+	calls := 0
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// A distinct error tells "the wait reported it" apart from the next
+	// attempt noticing the cancelled context by itself.
+	errWait := errors.New("cancelled during the wait")
+	d.Sleep = func(context.Context, time.Duration) error {
+		cancel()
+		return errWait
+	}
+	_, err := d.Lookup(ctx, Query{Artist: "A", Title: "T"})
+	if !errors.Is(err, errWait) {
+		t.Errorf("err = %v, want the wait's error", err)
+	}
+	if calls != 1 {
+		t.Errorf("calls = %d, want 1: no request after a cancelled wait", calls)
+	}
+}
+
+func TestDiscogsStopsWhenThePacingWaitIsCancelled(t *testing.T) {
+	calls := 0
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Write([]byte(`{"results":[]}`))
+	})
+	d.Interval = time.Second
+	d.Now = func() time.Time { return time.Unix(1000, 0) }
+	if _, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err != nil {
+		t.Fatal(err)
+	}
+	errWait := errors.New("cancelled during the wait")
+	d.Sleep = func(context.Context, time.Duration) error { return errWait }
+	_, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	if !errors.Is(err, errWait) || calls != 1 {
+		t.Errorf("err = %v after %d calls; want the wait's error and no second request", err, calls)
+	}
+}
+
+func TestRetryAfterIsCappedAndCannotOverflow(t *testing.T) {
+	for _, header := range []string{
+		strconv.Itoa(int(maxRetryAfter/time.Second) + 1),
+		strconv.Itoa(math.MaxInt64), // times a second overflows to a negative wait
+	} {
+		calls := 0
+		d, slept := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls == 1 {
+				w.Header().Set("Retry-After", header)
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.Write([]byte(`{"results":[]}`))
+		})
+		if _, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err != nil {
+			t.Fatal(err)
+		}
+		if want := []time.Duration{maxRetryAfter}; !reflect.DeepEqual(*slept, want) {
+			t.Errorf("Retry-After %s: slept %v, want %v", header, *slept, want)
+		}
+	}
+}
+
+func TestDiscogsErrorCarriesTheResponseBody(t *testing.T) {
+	const reason = "Query time exceeded"
+	const token = "secret-token-value"
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusInternalServerError)
+		// A hostile or careless server: control characters, the credentials
+		// echoed back, and far more text than belongs in an error.
+		w.Write([]byte("{\"message\":\"" + reason + "\x1b[31m\n\"} " + auth + " " + token + strings.Repeat("x", 10*maxErrBody)))
+	}))
+	defer srv.Close()
+	d := NewDiscogs(token, srv.URL)
+	d.Interval = 0
+	_, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	if err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("err = %v, want it to quote the response body (%q)", err, reason)
+	}
+	msg := err.Error()
+	if !strings.Contains(auth, token) {
+		t.Fatalf("test is broken: the request carried no token (Authorization %q)", auth)
+	}
+	if strings.Contains(msg, token) {
+		t.Errorf("the error leaks the token: %s", msg)
+	}
+	if strings.ContainsFunc(msg, unicode.IsControl) {
+		t.Errorf("the error carries control characters: %q", msg)
+	}
+	if len(msg) > maxErrBody+100 {
+		t.Errorf("the error is %d bytes; the body excerpt should stop near %d", len(msg), maxErrBody)
 	}
 }

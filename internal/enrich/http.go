@@ -6,24 +6,33 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	maxRetries = 3
 	maxBody    = 4 << 20
+	// maxRetryAfter caps how long a server's Retry-After is honoured.
+	maxRetryAfter = 2 * time.Minute
+	// maxErrBody is how much of an error response's body goes into the error.
+	maxErrBody = 200
 )
 
 // fetcher is the HTTP plumbing both sources share: requests are spaced at least
 // Interval apart, and a throttling response (429, or MusicBrainz's 503) is
 // retried after the server's Retry-After, or RetryWait when it gives none.
+// Sleep does both kinds of waiting and returns early, with the context's
+// error, when the context ends.
 // It is not safe for concurrent use; lookups run one at a time.
 type fetcher struct {
 	Client    *http.Client
 	UserAgent string
 	Interval  time.Duration
 	RetryWait time.Duration
-	Sleep     func(time.Duration)
+	Sleep     func(ctx context.Context, d time.Duration) error
 	Now       func() time.Time
 	last      time.Time
 }
@@ -34,27 +43,34 @@ func newFetcher(interval, retryWait time.Duration) fetcher {
 		UserAgent: UserAgent,
 		Interval:  interval,
 		RetryWait: retryWait,
-		Sleep:     time.Sleep,
+		Sleep:     sleepCtx,
 		Now:       time.Now,
 	}
 }
 
-func (f *fetcher) pace() {
+func (f *fetcher) pace(ctx context.Context) error {
 	if !f.last.IsZero() {
 		if wait := f.Interval - f.Now().Sub(f.last); wait > 0 {
-			f.Sleep(wait)
+			if err := f.Sleep(ctx, wait); err != nil {
+				return err
+			}
 		}
 	}
 	f.last = f.Now()
+	return nil
 }
 
-// get returns the body of a 200 response. A 401 is ErrUnauthorized.
-func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]string) ([]byte, error) {
+// get returns the body of a 200 response. A 401 is ErrUnauthorized. Any other
+// failure quotes the start of the response body, with every one of secrets
+// removed from it first, so credentials a server echoes back stay out of errors.
+func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]string, secrets ...string) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		f.pace()
+		if err := f.pace(ctx); err != nil {
+			return nil, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, err
@@ -81,8 +97,13 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 			if attempt >= maxRetries {
 				return nil, fmt.Errorf("still throttled after %d retries (HTTP %d)", maxRetries, resp.StatusCode)
 			}
-			f.Sleep(f.retryDelay(resp))
+			if err := f.Sleep(ctx, f.retryDelay(resp)); err != nil {
+				return nil, err
+			}
 		default:
+			if excerpt := bodyExcerpt(body, secrets); excerpt != "" {
+				return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, excerpt)
+			}
 			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 	}
@@ -90,7 +111,45 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 
 func (f *fetcher) retryDelay(resp *http.Response) time.Duration {
 	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
-		return min(time.Duration(s)*time.Second, 2*time.Minute)
+		// Compare in seconds: a huge value times time.Second would overflow.
+		if s >= int(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(s) * time.Second
 	}
 	return f.RetryWait
+}
+
+// bodyExcerpt is the start of an error response, made safe to print: secrets
+// are removed before the cut (so a cut cannot leave half of one behind), then
+// control characters are dropped and whitespace is collapsed.
+func bodyExcerpt(body []byte, secrets []string) string {
+	s := string(body)
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	if len(s) > maxErrBody {
+		s = s[:maxErrBody]
+	}
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// sleepCtx waits for d, or returns ctx's error as soon as ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

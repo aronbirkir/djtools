@@ -3,6 +3,7 @@ package enrich
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -17,8 +18,11 @@ const (
 	discogsBase       = "https://api.discogs.com"
 	discogsAuthPrefix = "Discogs token="
 	searchPath        = "/database/search"
+	paramType         = "type"
+	typeRelease       = "release"
 	paramArtist       = "artist"
 	paramTrack        = "track"
+	paramPerPage      = "per_page"
 	discogsPerPage    = "5"
 	// 60 requests a minute are allowed with a token; stay a little under.
 	discogsInterval = 1100 * time.Millisecond
@@ -41,15 +45,20 @@ func NewDiscogs(token, baseURL string) *Discogs {
 
 func (d *Discogs) Name() string { return SourceDiscogs }
 
+// Lookup searches for q. With no artist or no title there is nothing to search
+// for: that is a no-match, and no request is made.
 func (d *Discogs) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
+	if strings.TrimSpace(q.Artist) == "" || strings.TrimSpace(q.Title) == "" {
+		return nil, nil
+	}
 	v := url.Values{
-		"type":      {"release"},
-		paramArtist: {q.Artist},
-		paramTrack:  {q.Title},
-		"per_page":  {discogsPerPage},
+		paramType:    {typeRelease},
+		paramArtist:  {q.Artist},
+		paramTrack:   {q.Title},
+		paramPerPage: {discogsPerPage},
 	}
 	body, err := d.get(ctx, d.BaseURL+searchPath+"?"+v.Encode(),
-		map[string]string{"Authorization": discogsAuthPrefix + d.Token})
+		map[string]string{"Authorization": discogsAuthPrefix + d.Token}, d.Token)
 	if err != nil {
 		return nil, fmt.Errorf("discogs: %w", err)
 	}
@@ -66,15 +75,21 @@ type discogsResult struct {
 	Style []string        `json:"style"`
 }
 
+// parseDiscogs reads a search response. An empty results array is a no-match; a
+// body with no results array at all (an error object, say) is an error, so it
+// is never cached as one.
 func parseDiscogs(body []byte) ([]Candidate, error) {
 	var r struct {
-		Results []discogsResult `json:"results"`
+		Results *[]discogsResult `json:"results"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, fmt.Errorf("discogs: decode: %w", err)
 	}
+	if r.Results == nil {
+		return nil, errors.New("discogs: the response has no results array")
+	}
 	var out []Candidate
-	for _, x := range r.Results {
+	for _, x := range *r.Results {
 		artist, _, ok := strings.Cut(x.Title, " - ")
 		if !ok {
 			continue
