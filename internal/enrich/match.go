@@ -40,8 +40,9 @@ type Match struct {
 	Band      Band
 }
 
-// Rank picks the best candidate. The score is the artist similarity, times the
-// title similarity when the candidate carries a track title. Equal scores are
+// Rank picks the best candidate. The score is the artist similarity (see
+// artistSimilarity), times the title similarity when the candidate carries a
+// track title. Equal scores are
 // broken in favour of the earliest known year, which is the original release
 // rather than a reissue; after that, source order wins.
 func Rank(q Query, cands []Candidate) (Match, bool) {
@@ -81,11 +82,60 @@ func earlier(a, b int) bool {
 }
 
 func score(q Query, c Candidate) float64 {
-	s := similarity(q.Artist, c.Artist)
+	s := artistSimilarity(q.Artist, c.Artist)
 	if c.Title != "" {
 		s *= similarity(q.Title, c.Title)
 	}
 	return s
+}
+
+// artistStopWords are the words that join or decorate artist names without
+// naming anybody: one database writes "Prince & The Revolution" and another
+// "Prince And The Revolution", one "Gorillaz, D.R.A.M." and another "Gorillaz
+// Feat. D.R.A.M.". They are compared as tokens gives them, lower-cased and
+// without dots. "&" never survives tokens (punctuation separates words); it is
+// listed so the set says everything that is ignored.
+var artistStopWords = map[string]bool{
+	"and":       true,
+	"&":         true,
+	"feat":      true,
+	"ft":        true,
+	"featuring": true,
+	"vs":        true,
+	"x":         true,
+	"with":      true,
+	"the":       true,
+}
+
+// artistSimilarity compares two artist names. It is the larger of two
+// readings: similarity, which drops a featuring tail ("Disclosure feat. Sam
+// Smith" is "Disclosure"), and the Jaccard similarity of all the words, the
+// featured names included, without artistStopWords. Titles are not compared
+// this way: in a title "and" and "the" are words like any other.
+func artistSimilarity(a, b string) float64 {
+	return max(similarity(a, b), jaccard(artistWords(a), artistWords(b)))
+}
+
+// artistWords is the word set of an artist name with brackets dropped, any
+// featuring tail kept and artistStopWords removed. A name made of stop-words
+// only (the band "The The") keeps its words.
+func artistWords(s string) map[string]bool {
+	all := words(s, true, false)
+	if len(all) == 0 {
+		all = words(s, false, false)
+	}
+	set := map[string]bool{}
+	for _, w := range all {
+		if !artistStopWords[w] {
+			set[w] = true
+		}
+	}
+	if len(set) == 0 {
+		for _, w := range all {
+			set[w] = true
+		}
+	}
+	return set
 }
 
 // similarity is the Jaccard similarity of the two strings' word sets, after
@@ -94,7 +144,12 @@ func similarity(a, b string) float64 {
 	if x := strings.ToLower(strings.TrimSpace(a)); x != "" && x == strings.ToLower(strings.TrimSpace(b)) {
 		return 1 // covers names with no words in them, such as "!!!"
 	}
-	sa, sb := wordSet(a), wordSet(b)
+	return jaccard(wordSet(a), wordSet(b))
+}
+
+// jaccard is the share of the two sets' words that both hold; 0 when either
+// is empty.
+func jaccard(sa, sb map[string]bool) float64 {
 	if len(sa) == 0 || len(sb) == 0 {
 		return 0
 	}
@@ -145,11 +200,18 @@ func foldDiacritics(s string) string {
 // and dots are deleted inside words ("Don't" is "dont", "M.I.A." is "mia") and
 // any other punctuation separates words.
 func tokens(s string, stripBrackets bool) []string {
+	return words(s, stripBrackets, true)
+}
+
+// words is tokens with the featuring tail kept when stripFeaturing is false.
+func words(s string, stripBrackets, stripFeaturing bool) []string {
 	s = foldDiacritics(s)
 	if stripBrackets {
 		s = bracketed.ReplaceAllString(s, " ")
 	}
-	s = featuring.ReplaceAllString(s, "")
+	if stripFeaturing {
+		s = featuring.ReplaceAllString(s, "")
+	}
 	s = strings.Map(func(r rune) rune {
 		switch {
 		case r == '\'' || r == '\u2019' || r == '.':

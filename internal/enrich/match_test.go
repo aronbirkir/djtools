@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -152,5 +153,65 @@ func TestBandString(t *testing.T) {
 			t.Errorf("Band %d has empty or duplicate name %q", b, s)
 		}
 		seen[s] = true
+	}
+}
+
+// artistScore is how Rank scores an artist alone: the candidate has no title.
+func artistScore(tag, candidate string) float64 {
+	return score(Query{Artist: tag, Title: "T"}, Candidate{Artist: candidate})
+}
+
+// The first two pairs are from the first real dry run (2026-11-30): the tag's
+// spelling on the left, Discogs's on the right.
+func TestArtistSimilarityIgnoresConnectiveWords(t *testing.T) {
+	tests := []struct {
+		name, tag, candidate string
+		want                 float64
+	}{
+		{"& and And", "Prince & The Revolution", "Prince And The Revolution", 1},
+		{"comma and Feat.", "Gorillaz, D.R.A.M.", "Gorillaz Feat. D.R.A.M.", 1},
+		{"a featuring tail on one side only", "Disclosure feat. Sam Smith", "Disclosure", 1},
+		{"a leading The", "The Chemical Brothers", "Chemical Brothers", 1},
+		{"another word still counts", "Daft Punk", "Daft Punk Tribute", 2.0 / 3},
+		{"disjoint", "Justice", "Daft Punk", 0},
+		{"a name of stop-words only keeps its words", "The The", "The The", 1},
+		{"a name of stop-words only is not everybody", "The The", "Daft Punk", 0},
+		// As before: here the shared "the" is the first name's only word.
+		{"a name of stop-words only against one with more", "The The", "The Chemical Brothers", 1.0 / 3},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := artistScore(tc.tag, tc.candidate)
+			if math.Abs(got-tc.want) > 1e-9 {
+				t.Errorf("artist score of %q against %q = %v, want %v", tc.tag, tc.candidate, got, tc.want)
+			}
+			if back := artistScore(tc.candidate, tc.tag); math.Abs(back-got) > 1e-9 {
+				t.Errorf("the score depends on the side: %v one way, %v the other", got, back)
+			}
+		})
+	}
+	if s := artistScore("Daft Punk", "Daft Punk Tribute"); s >= StrongThreshold {
+		t.Errorf("an artist with a word more scores %v, which is strong (%v)", s, StrongThreshold)
+	}
+}
+
+// Every word in the set is ignored between two names, whatever its case.
+func TestEveryArtistStopWordIsIgnored(t *testing.T) {
+	if len(artistStopWords) == 0 {
+		t.Fatal("no stop-words")
+	}
+	for w := range artistStopWords {
+		with := "Alpha " + strings.ToUpper(w) + " Beta"
+		if got := artistScore(with, "Alpha Beta"); got != 1 {
+			t.Errorf("stop-word %q: %q against %q scores %v, want 1", w, with, "Alpha Beta", got)
+		}
+	}
+}
+
+// Titles are compared as before: a connective word in a title is a word.
+func TestTitleSimilarityKeepsConnectiveWords(t *testing.T) {
+	q := Query{Artist: "A B", Title: "Me And You"}
+	if got, want := score(q, Candidate{Artist: "A B", Title: "Me You"}), 2.0/3; math.Abs(got-want) > 1e-9 {
+		t.Errorf("score = %v, want %v: the title lost a word", got, want)
 	}
 }
