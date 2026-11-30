@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -276,5 +277,65 @@ func TestMusicBrainzGivesUpWithErrThrottledWhenAlwaysUnavailable(t *testing.T) {
 	}
 	if calls != maxRetries+1 {
 		t.Errorf("calls = %d, want %d", calls, maxRetries+1)
+	}
+}
+
+// MusicBrainz answers 503 when it is busy, sporadically: a flat short wait
+// spends every retry inside the same busy spell.
+func TestMusicBrainzWaitsLongerBeforeEachRetry(t *testing.T) {
+	m, slept := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	if _, err := m.Lookup(context.Background(), testQuery); !errors.Is(err, ErrThrottled) {
+		t.Fatalf("err = %v, want ErrThrottled", err)
+	}
+	if len(*slept) != maxRetries {
+		t.Fatalf("slept %v, want %d waits", *slept, maxRetries)
+	}
+	for i := 1; i < len(*slept); i++ {
+		if (*slept)[i] <= (*slept)[i-1] {
+			t.Errorf("slept %v; want each wait longer than the one before", *slept)
+			break
+		}
+	}
+	var want []time.Duration
+	for wait, i := mbRetryWait, 0; i < maxRetries; wait, i = wait*mbRetryFactor, i+1 {
+		want = append(want, wait)
+	}
+	if !reflect.DeepEqual(*slept, want) {
+		t.Errorf("slept %v, want %v", *slept, want)
+	}
+}
+
+// What the server asks for still comes first, up to the cap.
+func TestMusicBrainzHonoursRetryAfterUpToTheCap(t *testing.T) {
+	const asked = 9 * time.Second
+	headers := []string{
+		strconv.Itoa(int(asked / time.Second)),
+		strconv.Itoa(int(maxRetryAfter/time.Second) + 1),
+		"", // none: the source's own backoff
+	}
+	calls := 0
+	m, slept := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls < len(headers) {
+			if headers[calls] != "" {
+				w.Header().Set("Retry-After", headers[calls])
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			calls++
+			return
+		}
+		w.Write([]byte(noRecordings))
+	})
+	if len(headers) > maxRetries {
+		t.Fatalf("the test needs %d retries; only %d are made", len(headers), maxRetries)
+	}
+	if _, err := m.Lookup(context.Background(), testQuery); err != nil {
+		t.Fatal(err)
+	}
+	// The third wait is the backoff's third step.
+	want := []time.Duration{asked, maxRetryAfter, mbRetryWait * mbRetryFactor * mbRetryFactor}
+	if !reflect.DeepEqual(*slept, want) {
+		t.Errorf("slept %v, want %v", *slept, want)
 	}
 }

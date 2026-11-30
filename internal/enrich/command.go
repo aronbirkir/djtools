@@ -97,9 +97,10 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 // inside the chain. So a primary match never reaches fallback, a cached primary
 // no-match is not asked again, and an answer from fallback is never stored as
 // primary's: when primary fails nothing of it is cached and the next run asks
-// it again.
-func lookupSource(primary, fallback Source, cache *Cache) Source {
-	return Fallback{Sources: []Source{
+// it again. A fallback that stays throttled is switched off for the rest of the
+// run (see Fallback) instead of stopping it.
+func lookupSource(primary, fallback Source, cache *Cache) *Fallback {
+	return &Fallback{Sources: []Source{
 		&Cached{Inner: primary, Cache: cache, SaveEvery: saveEvery},
 		&Cached{Inner: fallback, Cache: cache, SaveEvery: saveEvery},
 	}}
@@ -112,7 +113,24 @@ const (
 	msgInterrupted = "interrupted; saving the lookups so far"
 	msgThrottled   = "try again later (the lookups so far are cached)"
 	msgNoWrites    = "writing tags is not available yet; re-run with --dry-run"
+	// After the name of a source the chain switched off.
+	msgSwitchedOff = "kept answering that it is rate-limiting or unavailable and was not asked again; tracks it would have answered will be retried on the next run (nothing was cached for them)"
 )
+
+// switcher is a source that may stop asking some of its sources during a run,
+// as a Fallback does.
+type switcher interface {
+	SwitchedOff() []string
+}
+
+// reportSwitchedOff says, one line for each, which sources src stopped asking.
+func reportSwitchedOff(stderr io.Writer, src Source) {
+	if s, ok := src.(switcher); ok {
+		for _, name := range s.SwitchedOff() {
+			fmt.Fprintf(stderr, "dj enrich: %s %s\n", name, msgSwitchedOff)
+		}
+	}
+}
 
 // interruptContext returns a context that is cancelled by the first Ctrl-C.
 // It then stops listening, so that a second Ctrl-C gets the default behaviour
@@ -200,6 +218,7 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 	if err := Summary(stdout, plan); err != nil {
 		return fail(err)
 	}
+	reportSwitchedOff(stderr, src)
 
 	fmt.Fprintln(stdout, "\nThis was a dry run. No tags were changed.")
 	if len(plan.Failed) > 0 {

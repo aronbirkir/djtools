@@ -22,7 +22,7 @@ func fbSource(name string, cands []Candidate) *fakeSource {
 
 func fbLookup(t *testing.T, first, second *fakeSource) ([]Candidate, error) {
 	t.Helper()
-	return Fallback{Sources: []Source{first, second}}.Lookup(context.Background(), testQuery)
+	return (&Fallback{Sources: []Source{first, second}}).Lookup(context.Background(), testQuery)
 }
 
 // The test candidates must sit in the bands their names claim, or the tests
@@ -122,15 +122,23 @@ func TestFallbackReturnsAnErrorFromTheSecondSource(t *testing.T) {
 		"unauthorized": ErrUnauthorized,
 		"cache write":  fmt.Errorf("%w: disk full", ErrCacheWrite),
 	} {
-		got, gotErr := fbLookup(t, fbSource("first", fbWeak), &fakeSource{name: "second", err: err})
-		if got != nil || gotErr != err {
-			t.Errorf("%s: got %v, %v; want the second source's error itself, not the first's weak answer", name, got, gotErr)
+		second := &fakeSource{name: "second", err: err}
+		f := &Fallback{Sources: []Source{fbSource("first", fbWeak), second}}
+		for i := 1; i <= 2; i++ {
+			got, gotErr := f.Lookup(context.Background(), testQuery)
+			if got != nil || gotErr != err {
+				t.Errorf("%s: got %v, %v; want the second source's error itself, not the first's weak answer", name, got, gotErr)
+			}
+			// Only staying throttled switches a source off.
+			if second.calls != i || len(f.SwitchedOff()) != 0 {
+				t.Errorf("%s: asked %d times after %d lookups, switched off %v; want it asked every time", name, second.calls, i, f.SwitchedOff())
+			}
 		}
 	}
 }
 
 func TestFallbackNameNamesEverySource(t *testing.T) {
-	f := Fallback{Sources: []Source{&fakeSource{name: SourceDiscogs}, &fakeSource{name: SourceMusicBrainz}}}
+	f := &Fallback{Sources: []Source{&fakeSource{name: SourceDiscogs}, &fakeSource{name: SourceMusicBrainz}}}
 	if got, want := f.Name(), SourceDiscogs+fallbackNameSeparator+SourceMusicBrainz; got != want {
 		t.Errorf("Name() = %q, want %q", got, want)
 	}
@@ -139,7 +147,7 @@ func TestFallbackNameNamesEverySource(t *testing.T) {
 	if f.Name() == SourceDiscogs {
 		t.Error("the chain has the first source's name")
 	}
-	if got, err := (Fallback{}).Lookup(context.Background(), testQuery); got != nil || err != nil {
+	if got, err := (&Fallback{}).Lookup(context.Background(), testQuery); got != nil || err != nil {
 		t.Errorf("no sources: got %v, %v; want a no-match", got, err)
 	}
 }
@@ -155,7 +163,7 @@ func TestBuildStopsWhenTheFirstSourceOfAFallbackIsDown(t *testing.T) {
 	}
 	down := &fakeSource{name: "first", err: errors.New("network down")}
 	up := &fakeSource{name: "second", results: results}
-	p, err := Build(context.Background(), tracks, Fallback{Sources: []Source{down, up}}, nil)
+	p, err := Build(context.Background(), tracks, &Fallback{Sources: []Source{down, up}}, nil)
 	if !errors.Is(err, ErrTooManyFailures) {
 		t.Fatalf("err = %v, want ErrTooManyFailures", err)
 	}
@@ -171,7 +179,7 @@ func TestBuildStopsWhenTheFirstSourceOfAFallbackIsDown(t *testing.T) {
 func TestBuildRecordsWhichSourceOfAFallbackMatched(t *testing.T) {
 	first := fbSource(SourceDiscogs, []Candidate{{Source: SourceDiscogs, Artist: "Somebody Else", Label: "Wrong Label", Year: 1990}})
 	second := fbSource(SourceMusicBrainz, []Candidate{{Source: SourceMusicBrainz, Artist: testArtist, Title: testTitle, Styles: []string{"Deep House"}, Year: 2015}})
-	p := buildOne(t, Fields{}, Fallback{Sources: []Source{first, second}})
+	p := buildOne(t, Fields{}, &Fallback{Sources: []Source{first, second}})
 	if len(p.Entries) != 1 {
 		t.Fatalf("entries = %d, skipped %v", len(p.Entries), p.Skipped)
 	}
@@ -182,8 +190,71 @@ func TestBuildRecordsWhichSourceOfAFallbackMatched(t *testing.T) {
 
 	// And when nothing is usable, the skip still says how weak the best was.
 	second = fbSource(SourceMusicBrainz, nil)
-	p = buildOne(t, Fields{}, Fallback{Sources: []Source{first, second}})
+	p = buildOne(t, Fields{}, &Fallback{Sources: []Source{first, second}})
 	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonWeakMatch) {
 		t.Errorf("entries %+v, skipped %v; want a %q skip", p.Entries, p.Skipped, ReasonWeakMatch)
+	}
+}
+
+// A later source that stays throttled is optional help that is not available:
+// the lookup is answered with what the earlier sources gave, and that source
+// is left alone for the rest of the run.
+func TestFallbackSwitchesOffALaterSourceThatStaysThrottled(t *testing.T) {
+	other := Query{Artist: testArtist, Title: "Another Track"}
+	first := &fakeSource{name: "first", results: map[Query][]Candidate{testQuery: fbWeak}}
+	second := &fakeSource{name: "second", err: fmt.Errorf("second: %w", ErrThrottled)}
+	f := &Fallback{Sources: []Source{first, second}}
+
+	got, err := f.Lookup(context.Background(), testQuery)
+	if err != nil || !reflect.DeepEqual(got, fbWeak) {
+		t.Errorf("got %v, %v; want the first source's weak candidates and no error", got, err)
+	}
+	got, err = f.Lookup(context.Background(), other)
+	if err != nil || got != nil {
+		t.Errorf("next lookup: got %v, %v; want a no-match", got, err)
+	}
+	if first.calls != 2 || second.calls != 1 {
+		t.Errorf("asked %d and %d times; want 2 and 1: a switched-off source gets no more requests", first.calls, second.calls)
+	}
+	if got, want := f.SwitchedOff(), []string{second.Name()}; !reflect.DeepEqual(got, want) {
+		t.Errorf("SwitchedOff() = %v, want %v", got, want)
+	}
+}
+
+// With three sources the one after the switched-off one is still asked, and
+// the weak candidates around it are pooled as on the no-usable-match path.
+func TestFallbackGoesOnPastASwitchedOffSource(t *testing.T) {
+	thirdWeak := []Candidate{{Source: "third", Artist: testArtist, Title: "Another Song"}}
+	first, third := fbSource("first", fbWeak), fbSource("third", thirdWeak)
+	second := &fakeSource{name: "second", err: fmt.Errorf("second: %w", ErrThrottled)}
+	f := &Fallback{Sources: []Source{first, second, third}}
+	want := append(append([]Candidate{}, fbWeak...), thirdWeak...)
+	for i := 0; i < 2; i++ {
+		got, err := f.Lookup(context.Background(), testQuery)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("lookup %d: got %v, %v; want %v", i, got, err, want)
+		}
+	}
+	if first.calls != 2 || second.calls != 1 || third.calls != 2 {
+		t.Errorf("asked %d, %d and %d times; want 2, 1 and 2", first.calls, second.calls, third.calls)
+	}
+}
+
+// The first source is the one the run depends on: its ErrThrottled is the
+// lookup's error, every time, and switches nothing off.
+func TestFallbackPassesOnTheFirstSourcesErrThrottled(t *testing.T) {
+	throttled := fmt.Errorf("first: %w", ErrThrottled)
+	first, second := &fakeSource{name: "first", err: throttled}, fbSource("second", fbSecond)
+	f := &Fallback{Sources: []Source{first, second}}
+	for i := 0; i < 2; i++ {
+		if got, err := f.Lookup(context.Background(), testQuery); got != nil || err != throttled {
+			t.Errorf("lookup %d: got %v, %v; want the first source's error itself", i, got, err)
+		}
+	}
+	if first.calls != 2 || second.calls != 0 {
+		t.Errorf("asked %d and %d times; want 2 and none", first.calls, second.calls)
+	}
+	if off := f.SwitchedOff(); len(off) != 0 {
+		t.Errorf("SwitchedOff() = %v, want none", off)
 	}
 }

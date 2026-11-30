@@ -242,6 +242,9 @@ func TestThrottlingThatNeverClearsStopsTheRunAtTheFirstTrack(t *testing.T) {
 	if !oneLine(errOut, ErrThrottled.Error()) || !strings.Contains(errOut, msgThrottled) || !strings.Contains(errOut, SourceDiscogs) {
 		t.Errorf("stderr = %q; want one line naming %s, %q and %q", errOut, SourceDiscogs, ErrThrottled, msgThrottled)
 	}
+	if strings.Contains(errOut, msgSwitchedOff) {
+		t.Errorf("stderr = %q; the primary is never switched off", errOut)
+	}
 	if len(cache.Entries) != 0 {
 		t.Errorf("a throttled lookup left %d cache entries", len(cache.Entries))
 	}
@@ -569,6 +572,9 @@ func TestDryRunFallsBackToMusicBrainz(t *testing.T) {
 		if code != exitOK {
 			t.Fatalf("%s: exit %d: %s", when, code, errOut)
 		}
+		if strings.Contains(errOut, msgSwitchedOff) {
+			t.Errorf("%s: stderr claims a source was switched off: %q", when, errOut)
+		}
 		var strongRow, mediumRow string
 		for _, line := range strings.Split(out, "\n") {
 			switch {
@@ -605,5 +611,111 @@ func TestHelpNamesBothSources(t *testing.T) {
 		if !strings.Contains(help, source) {
 			t.Errorf("the help does not mention %s:\n%s", source, e.String())
 		}
+	}
+}
+
+// The real chain, with Discogs knowing nothing and MusicBrainz answering 503
+// to everything: the fallback being busy must not stop the run.
+func TestABusyMusicBrainzDoesNotStopTheRun(t *testing.T) {
+	c, _ := newCollection(t)
+	discogsCalls, mbCalls := 0, 0
+	discogs, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		discogsCalls++
+		w.Write([]byte(`{"results":[]}`))
+	})
+	mb, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		mbCalls++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
+	cfg := c.config()
+	cfg.dryRun = true
+
+	code, out, errOut := run(t, cfg, lookupSource(discogs, mb, cache), "")
+	if code != exitOK {
+		t.Errorf("exit %d, want %d: %s", code, exitOK, errOut)
+	}
+	// Both tracks that need work reach Discogs; MusicBrainz is given up on
+	// during the first and not asked for the second.
+	if discogsCalls != 2 || mbCalls != maxRetries+1 {
+		t.Errorf("%d Discogs and %d MusicBrainz requests; want 2 and %d", discogsCalls, mbCalls, maxRetries+1)
+	}
+	if strings.Contains(out, ReasonLookupFailed) {
+		t.Errorf("a busy fallback was reported as a failed lookup:\n%s", out)
+	}
+	if !strings.Contains(errOut, SourceMusicBrainz) {
+		t.Errorf("stderr = %q; want it to say %s was switched off", errOut, SourceMusicBrainz)
+	}
+	if !oneLine(errOut, SourceMusicBrainz+" "+msgSwitchedOff) {
+		t.Errorf("stderr = %q; want one line naming %s with %q", errOut, SourceMusicBrainz, msgSwitchedOff)
+	}
+	// The Discogs no-matches are kept; nothing is filed under MusicBrainz, so
+	// the next run asks it for both tracks.
+	if len(cache.Entries) != 2 {
+		t.Errorf("%d cache entries, want the two Discogs answers", len(cache.Entries))
+	}
+	for key := range cache.Entries {
+		if strings.HasPrefix(key, SourceMusicBrainz) {
+			t.Errorf("the cache holds %q for a source that never answered", key)
+		}
+	}
+}
+
+// The chain Run builds, over fakes: MusicBrainz stays throttled.
+func TestAThrottledMusicBrainzIsSwitchedOffAndNothingIsCachedForIt(t *testing.T) {
+	s := newSources(t)
+	other := Query{Artist: testArtist, Title: "Another Track"}
+	weak := []Candidate{{Source: SourceDiscogs, Artist: "Somebody Else"}}
+	s.discogs.results[testQuery] = weak
+	s.musicbrainz.err = fmt.Errorf("%s: %w", SourceMusicBrainz, ErrThrottled)
+	chain := lookupSource(s.discogs, s.musicbrainz, s.cache)
+
+	got, err := chain.Lookup(context.Background(), testQuery)
+	if err != nil || len(got) != 1 || got[0].Source != SourceDiscogs {
+		t.Errorf("got %v, %v; want Discogs's weak candidate and no error", got, err)
+	}
+	if got, err := chain.Lookup(context.Background(), other); got != nil || err != nil {
+		t.Errorf("next lookup: got %v, %v; want a no-match", got, err)
+	}
+	s.wantCalls(t, "MusicBrainz throttled", 2, 1)
+	if got, want := chain.SwitchedOff(), []string{SourceMusicBrainz}; len(got) != 1 || got[0] != want[0] {
+		t.Errorf("SwitchedOff() = %v, want %v", got, want)
+	}
+	for _, q := range []Query{testQuery, other} {
+		if _, ok := s.cache.Entries[cacheKey(s.musicbrainz, q)]; ok {
+			t.Errorf("%+v: the cache holds a MusicBrainz entry though it never answered", q)
+		}
+		if _, ok := s.cache.Entries[cacheKey(s.discogs, q)]; !ok {
+			t.Errorf("%+v: Discogs's answer was not cached", q)
+		}
+	}
+
+	// The next run starts with nothing switched off: MusicBrainz is asked for
+	// both, Discogs for neither.
+	s.reload(t)
+	s.musicbrainz.err = nil
+	fromMB := []Candidate{{Source: SourceMusicBrainz, Artist: testArtist, Title: testTitle, Year: 2015}}
+	s.musicbrainz.results[testQuery] = fromMB
+	chain = lookupSource(s.discogs, s.musicbrainz, s.cache)
+	got, err = chain.Lookup(context.Background(), testQuery)
+	if err != nil || len(got) != 1 || got[0].Source != SourceMusicBrainz {
+		t.Errorf("next run: got %v, %v; want the MusicBrainz match", got, err)
+	}
+	if _, err := chain.Lookup(context.Background(), other); err != nil {
+		t.Error(err)
+	}
+	s.wantCalls(t, "next run", 2, 3)
+	if off := chain.SwitchedOff(); len(off) != 0 {
+		t.Errorf("next run: SwitchedOff() = %v, want none", off)
+	}
+}
+
+// A 503 that outlasts the retries ends as ErrThrottled too, so its text must
+// not claim rate-limiting alone.
+func TestErrThrottledCoversAnOutage(t *testing.T) {
+	// "Service Unavailable": the status's own last word.
+	words := strings.Fields(strings.ToLower(http.StatusText(http.StatusServiceUnavailable)))
+	if want := words[len(words)-1]; !strings.Contains(ErrThrottled.Error(), want) {
+		t.Errorf("ErrThrottled says %q; want it to cover a service that is %s", ErrThrottled, want)
 	}
 }

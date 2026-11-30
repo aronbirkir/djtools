@@ -26,8 +26,13 @@ const (
 	mbFieldArtist    = "artist"
 	// MusicBrainz is believed to ask for at most one request a second; stay a
 	// little under. Not yet checked against its documentation.
-	mbInterval  = 1100 * time.Millisecond
-	mbRetryWait = 2 * time.Second
+	mbInterval = 1100 * time.Millisecond
+	// MusicBrainz answers 503 when it is busy, in spells that a short flat wait
+	// would sit inside. The first retry waits mbRetryWait and each later one
+	// mbRetryFactor times longer (5s, 15s, 45s with maxRetries of 3), unless
+	// the server names a wait itself.
+	mbRetryWait   = 5 * time.Second
+	mbRetryFactor = 3
 )
 
 // mbCacheVersion is MusicBrainz's own cache version (see Versioned). Raise it
@@ -52,7 +57,9 @@ func NewMusicBrainz(baseURL string) *MusicBrainz {
 	if baseURL == "" {
 		baseURL = mbBase
 	}
-	return &MusicBrainz{BaseURL: baseURL, fetcher: newFetcher(mbInterval, mbRetryWait)}
+	m := &MusicBrainz{BaseURL: baseURL, fetcher: newFetcher(mbInterval, mbRetryWait)}
+	m.RetryFactor = mbRetryFactor
+	return m
 }
 
 func (m *MusicBrainz) Name() string { return SourceMusicBrainz }

@@ -22,14 +22,18 @@ const (
 	maxErrBody = 200
 )
 
-// ErrThrottled means a service went on answering with a throttling status
-// through every retry. The next lookup would meet the same wall after the same
-// waits, so a run stops on it at once.
-var ErrThrottled = errors.New("the service is rate-limiting requests")
+// ErrThrottled means a service went on answering with a throttling status (429,
+// or the 503 of a service that is busy or down) through every retry. The next
+// lookup would meet the same wall after the same waits, so a run stops on it at
+// once when it comes from the primary source; a Fallback stops asking a later
+// source that returns it.
+var ErrThrottled = errors.New("the service is rate-limiting or unavailable")
 
 // fetcher is the HTTP plumbing both sources share: requests are spaced at least
 // Interval apart, and a throttling response (429, or MusicBrainz's 503) is
 // retried after the server's Retry-After, or RetryWait when it gives none.
+// With a RetryFactor above 1 each further retry waits that many times longer
+// than the one before; otherwise every retry waits RetryWait.
 // Sleep does both kinds of waiting and returns early, with the context's
 // error, when the context ends.
 // It is not safe for concurrent use; lookups run one at a time.
@@ -38,9 +42,11 @@ type fetcher struct {
 	UserAgent string
 	Interval  time.Duration
 	RetryWait time.Duration
-	Sleep     func(ctx context.Context, d time.Duration) error
-	Now       func() time.Time
-	last      time.Time
+	// RetryFactor multiplies the wait for each retry after the first.
+	RetryFactor int
+	Sleep       func(ctx context.Context, d time.Duration) error
+	Now         func() time.Time
+	last        time.Time
 }
 
 func newFetcher(interval, retryWait time.Duration) fetcher {
@@ -104,7 +110,7 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 			if attempt >= maxRetries {
 				return nil, fmt.Errorf("%w: still throttled after %d retries (HTTP %d)", ErrThrottled, maxRetries, resp.StatusCode)
 			}
-			if err := f.Sleep(ctx, f.retryDelay(resp)); err != nil {
+			if err := f.Sleep(ctx, f.retryDelay(resp, attempt)); err != nil {
 				return nil, err
 			}
 		default:
@@ -116,7 +122,9 @@ func (f *fetcher) get(ctx context.Context, rawURL string, header map[string]stri
 	}
 }
 
-func (f *fetcher) retryDelay(resp *http.Response) time.Duration {
+// retryDelay is how long to wait before retry number attempt+1: the server's
+// Retry-After, capped at maxRetryAfter, or else the fetcher's own backoff.
+func (f *fetcher) retryDelay(resp *http.Response, attempt int) time.Duration {
 	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
 		// Compare in seconds: a huge value times time.Second would overflow.
 		if s >= int(maxRetryAfter/time.Second) {
@@ -124,7 +132,13 @@ func (f *fetcher) retryDelay(resp *http.Response) time.Duration {
 		}
 		return time.Duration(s) * time.Second
 	}
-	return f.RetryWait
+	wait := f.RetryWait
+	if f.RetryFactor > 1 {
+		for i := 0; i < attempt; i++ {
+			wait *= time.Duration(f.RetryFactor)
+		}
+	}
+	return wait
 }
 
 // bodyExcerpt is the start of an error response, made safe to print: secrets
