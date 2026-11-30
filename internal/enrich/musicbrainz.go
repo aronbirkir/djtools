@@ -33,6 +33,10 @@ const (
 	// the server names a wait itself.
 	mbRetryWait   = 5 * time.Second
 	mbRetryFactor = 3
+	// mbTimeout is how long one request may take. MusicBrainz is optional help
+	// and, in the first real run, took 11 to 20 seconds and more to answer: a
+	// request that slow is given up on rather than waited for.
+	mbTimeout = 10 * time.Second
 )
 
 // mbCacheVersion is MusicBrainz's own cache version (see Versioned). Raise it
@@ -57,7 +61,7 @@ func NewMusicBrainz(baseURL string) *MusicBrainz {
 	if baseURL == "" {
 		baseURL = mbBase
 	}
-	m := &MusicBrainz{BaseURL: baseURL, fetcher: newFetcher(mbInterval, mbRetryWait)}
+	m := &MusicBrainz{BaseURL: baseURL, fetcher: newFetcher(mbInterval, mbRetryWait, mbTimeout)}
 	m.RetryFactor = mbRetryFactor
 	return m
 }

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // Candidates for testQuery, one for each thing a source can say.
@@ -117,24 +118,152 @@ func TestFallbackReturnsAnErrorFromTheFirstSourceWithoutAskingTheNext(t *testing
 	}
 }
 
-func TestFallbackReturnsAnErrorFromTheSecondSource(t *testing.T) {
+// Three errors end the lookup whichever source they come from, however often:
+// the run cannot go on past them, so they are never absorbed or counted.
+func TestFallbackReturnsTheErrorsThatStopARunFromTheSecondSource(t *testing.T) {
 	for name, err := range map[string]error{
-		"transient":    errors.New("down"),
 		"unauthorized": ErrUnauthorized,
 		"cache write":  fmt.Errorf("%w: disk full", ErrCacheWrite),
+		"cancelled":    fmt.Errorf("second: %w", context.Canceled),
 	} {
 		second := &fakeSource{name: "second", err: err}
 		f := &Fallback{Sources: []Source{fbSource("first", fbWeak), second}}
-		for i := 1; i <= 2; i++ {
+		for i := 1; i <= maxFallbackFailures+1; i++ {
 			got, gotErr := f.Lookup(context.Background(), testQuery)
 			if got != nil || gotErr != err {
 				t.Errorf("%s: got %v, %v; want the second source's error itself, not the first's weak answer", name, got, gotErr)
 			}
-			// Only staying throttled switches a source off.
 			if second.calls != i || len(f.SwitchedOff()) != 0 {
 				t.Errorf("%s: asked %d times after %d lookups, switched off %v; want it asked every time", name, second.calls, i, f.SwitchedOff())
 			}
 		}
+	}
+}
+
+// A run that is being cancelled ends the lookup even when the later source
+// reports the cancellation as some error of its own.
+func TestFallbackReturnsALaterSourcesErrorWhenTheRunIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	boom := errors.New("request aborted")
+	second := &fakeSource{name: "second", err: boom, before: func(Query) { cancel() }}
+	f := &Fallback{Sources: []Source{fbSource("first", fbWeak), second}}
+	if got, err := f.Lookup(ctx, testQuery); got != nil || err != boom {
+		t.Errorf("got %v, %v; want the error of the lookup the cancellation interrupted", got, err)
+	}
+	if off := f.SwitchedOff(); len(off) != 0 {
+		t.Errorf("SwitchedOff() = %v; a cancelled run switches nothing off", off)
+	}
+}
+
+// offNames is the names of the sources f switched off.
+func offNames(f *Fallback) []string {
+	var names []string
+	for _, off := range f.SwitchedOff() {
+		names = append(names, off.Source)
+	}
+	return names
+}
+
+// queriesFor returns n distinct queries the first source knows nothing for,
+// so each goes on to the second.
+func queriesFor(n int) []Query {
+	var qs []Query
+	for i := 0; i < n; i++ {
+		qs = append(qs, Query{Artist: testArtist, Title: fmt.Sprintf("%s %02d", testTitle, i)})
+	}
+	return qs
+}
+
+// A later source that fails (a timeout, the network, a response it cannot
+// read) is optional help that did not arrive: the lookup is answered with what
+// the earlier sources gave, and after maxFallbackFailures such failures in a
+// row the source is left alone for the rest of the run.
+func TestFallbackAnswersWithoutALaterSourceThatFailsAndThenSwitchesItOff(t *testing.T) {
+	boom := errors.New("second: network down")
+	first, second := fbSource("first", fbWeak), &fakeSource{name: "second", err: boom}
+	f := &Fallback{Sources: []Source{first, second}}
+	var notified []SwitchOff
+	f.OnSwitchOff(func(off SwitchOff) { notified = append(notified, off) })
+
+	for i := 1; i <= maxFallbackFailures+2; i++ {
+		got, err := f.Lookup(context.Background(), testQuery)
+		if err != nil || !reflect.DeepEqual(got, fbWeak) {
+			t.Fatalf("lookup %d: got %v, %v; want the first source's weak candidates and no error", i, got, err)
+		}
+		asked, off := min(i, maxFallbackFailures), i >= maxFallbackFailures
+		if second.calls != asked || (len(f.SwitchedOff()) == 1) != off {
+			t.Errorf("after %d lookups: asked %d times, switched off %v; want %d times, switched off: %v",
+				i, second.calls, f.SwitchedOff(), asked, off)
+		}
+		// Whoever listens is told as it happens, and once.
+		if (len(notified) == 1) != off {
+			t.Errorf("after %d lookups: notified %v; want one notice from the moment of the switch-off", i, notified)
+		}
+	}
+	if first.calls != maxFallbackFailures+2 {
+		t.Errorf("the first source was asked %d times, want every time", first.calls)
+	}
+	off := f.SwitchedOff()
+	if len(off) != 1 || off[0].Source != second.Name() || !strings.Contains(off[0].Reason, boom.Error()) {
+		t.Fatalf("SwitchedOff() = %+v; want %s, with the last error (%v) as the reason", off, second.Name(), boom)
+	}
+	if !reflect.DeepEqual(notified, off) {
+		t.Errorf("notified %+v, want what SwitchedOff reports, %+v", notified, off)
+	}
+}
+
+// Only failures in a row count: an answer from the source starts the count
+// again, so a source that fails now and then is kept.
+func TestFallbackAnAnswerStartsALaterSourcesFailureCountAgain(t *testing.T) {
+	// Failures on both sides of each success, each row one short of the limit.
+	row := maxFallbackFailures - 1
+	qs := queriesFor(3*row + 2)
+	boom := errors.New("second: network down")
+	second := &fakeSource{name: "second", failing: map[Query]error{}}
+	for i, q := range qs {
+		if i%(row+1) != row { // every (row+1)th lookup succeeds
+			second.failing[q] = boom
+		}
+	}
+	f := &Fallback{Sources: []Source{&fakeSource{name: "first"}, second}}
+	for i, q := range qs {
+		if got, err := f.Lookup(context.Background(), q); got != nil || err != nil {
+			t.Errorf("lookup %d: got %v, %v; want a no-match", i, got, err)
+		}
+	}
+	if second.calls != len(qs) || len(f.SwitchedOff()) != 0 {
+		t.Errorf("asked %d times of %d, switched off %v; want it asked every time", second.calls, len(qs), f.SwitchedOff())
+	}
+
+	// And with nothing in between, the same number of failures is too many.
+	second = &fakeSource{name: "second", err: boom}
+	f = &Fallback{Sources: []Source{&fakeSource{name: "first"}, second}}
+	for _, q := range qs {
+		f.Lookup(context.Background(), q)
+	}
+	if second.calls != maxFallbackFailures || len(f.SwitchedOff()) != 1 {
+		t.Errorf("asked %d times, switched off %v; want it switched off after %d", second.calls, f.SwitchedOff(), maxFallbackFailures)
+	}
+}
+
+// The reason ends up on the user's terminal, on one line.
+func TestFallbackSwitchOffReasonIsSafeToPrint(t *testing.T) {
+	const word = "unreachable"
+	boom := errors.New("second:\x1b[31m " + word + "\r\n\tat all " + strings.Repeat("x", 10*maxReasonRunes))
+	f := &Fallback{Sources: []Source{&fakeSource{name: "first"}, &fakeSource{name: "second", err: boom}}}
+	for i := 0; i < maxFallbackFailures; i++ {
+		f.Lookup(context.Background(), testQuery)
+	}
+	off := f.SwitchedOff()
+	if len(off) != 1 {
+		t.Fatalf("SwitchedOff() = %+v, want the second source", off)
+	}
+	reason := off[0].Reason
+	if !strings.Contains(reason, word) || strings.ContainsFunc(reason, unicode.IsControl) {
+		t.Errorf("reason = %q; want the error's words and no control characters", reason)
+	}
+	if n := len([]rune(reason)); n > 2*maxReasonRunes {
+		t.Errorf("the reason is %d characters; the error's text should be cut near %d", n, maxReasonRunes)
 	}
 }
 
@@ -221,8 +350,8 @@ func TestFallbackSwitchesOffALaterSourceThatStaysThrottled(t *testing.T) {
 	if first.calls != 2 || second.calls != 1 {
 		t.Errorf("asked %d and %d times; want 2 and 1: a switched-off source gets no more requests", first.calls, second.calls)
 	}
-	if got, want := f.SwitchedOff(), []string{second.Name()}; !reflect.DeepEqual(got, want) {
-		t.Errorf("SwitchedOff() = %v, want %v", got, want)
+	if got, want := f.SwitchedOff(), []SwitchOff{{Source: second.Name(), Reason: ErrThrottled.Error()}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("SwitchedOff() = %+v, want %+v", got, want)
 	}
 }
 

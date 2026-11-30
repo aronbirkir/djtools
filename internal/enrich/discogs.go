@@ -26,6 +26,9 @@ const (
 	discogsPerPage    = "5"
 	// 60 requests a minute are allowed with a token; stay a little under.
 	discogsInterval = 1100 * time.Millisecond
+	// discogsTimeout is how long one request may take. Discogs is the source
+	// the run depends on, so it is given time.
+	discogsTimeout = 30 * time.Second
 )
 
 // discogsCacheVersion is Discogs's own cache version (see Versioned). Raise it
@@ -45,7 +48,7 @@ func NewDiscogs(token, baseURL string) *Discogs {
 	if baseURL == "" {
 		baseURL = discogsBase
 	}
-	return &Discogs{Token: token, BaseURL: baseURL, fetcher: newFetcher(discogsInterval, time.Minute)}
+	return &Discogs{Token: token, BaseURL: baseURL, fetcher: newFetcher(discogsInterval, time.Minute, discogsTimeout)}
 }
 
 func (d *Discogs) Name() string { return SourceDiscogs }

@@ -602,3 +602,54 @@ func TestUserAgentHasTheFormMusicBrainzAsksFor(t *testing.T) {
 		t.Errorf("UserAgent = %q; want name/version ( contact-url )", UserAgent)
 	}
 }
+
+// MusicBrainz is optional help: a request it is slow to answer is given up on
+// sooner than one to Discogs, the source the run depends on.
+func TestMusicBrainzGivesUpOnASlowRequestSoonerThanDiscogs(t *testing.T) {
+	mb, discogs := NewMusicBrainz("").Client.Timeout, NewDiscogs(testToken, "").Client.Timeout
+	if mb != mbTimeout || discogs != discogsTimeout {
+		t.Errorf("timeouts %v and %v; want mbTimeout (%v) and discogsTimeout (%v)", mb, discogs, mbTimeout, discogsTimeout)
+	}
+	if mbTimeout <= 0 || mbTimeout >= discogsTimeout {
+		t.Errorf("mbTimeout = %v; want a real limit shorter than Discogs's %v", mbTimeout, discogsTimeout)
+	}
+}
+
+// testTimeout stands in for mbTimeout in tests: the only real time they spend.
+const testTimeout = 5 * time.Millisecond
+
+// newHangingMB is a MusicBrainz whose server never answers: each request is
+// held until the client gives up on it, which it does after testTimeout.
+func newHangingMB(t *testing.T) (*MusicBrainz, *int) {
+	t.Helper()
+	calls := new(int)
+	released := make(chan struct{})
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		*calls++
+		select {
+		case <-r.Context().Done():
+		case <-released:
+		}
+	})
+	// Runs before the server is closed, which waits for its handlers.
+	t.Cleanup(func() { close(released) })
+	m.Client.Timeout = testTimeout
+	return m, calls
+}
+
+// A request that outlasts the timeout is an ordinary failed lookup: not
+// throttling (there is nothing to wait out), and not the run being cancelled.
+func TestMusicBrainzRequestTimesOut(t *testing.T) {
+	m, calls := newHangingMB(t)
+	ctx := context.Background()
+	_, err := m.Lookup(ctx, testQuery)
+	if err == nil || *calls != 1 {
+		t.Fatalf("err = %v after %d requests; want an error after one", err, *calls)
+	}
+	if errors.Is(err, ErrThrottled) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		t.Errorf("err = %v; a timeout is neither throttling nor a cancelled run", err)
+	}
+	if !strings.Contains(err.Error(), SourceMusicBrainz) {
+		t.Errorf("err = %v; want it to name the source", err)
+	}
+}

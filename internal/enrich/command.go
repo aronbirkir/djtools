@@ -28,39 +28,56 @@ const saveEvery = 25
 // sits next to the XML, so a rerun from any directory finds it again.
 const cacheFileName = "enrich-cache.json"
 
+// Flag names that tests and messages refer to.
+const (
+	flagMusicBrainz = "musicbrainz"
+)
+
 type config struct {
 	xmlPath, musicDir, folder string
+	cache                     string // the --cache flag; "" means next to the XML
 	limit                     int
 	dryRun, yes               bool
+	musicBrainz               bool // ask MusicBrainz too
 }
 
-// Run executes the enrich subcommand and returns a process exit code.
-func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
+// parseFlags reads the command line. When ok is false the run ends here with
+// code: a usage error, or --help.
+func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool) {
 	fs := flag.NewFlagSet("enrich", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var cfg config
 	fs.StringVar(&cfg.xmlPath, "xml", "rekordbox.xml", "rekordbox XML export")
 	fs.StringVar(&cfg.musicDir, "music", "music", "music folder")
 	fs.StringVar(&cfg.folder, "folder", "", "only tracks under this folder")
 	fs.IntVar(&cfg.limit, "limit", 0, "look at no more than this many tracks; counts the tracks selected from the XML, before their files are read (0 means all)")
 	fs.BoolVar(&cfg.dryRun, "dry-run", false, "show the plan, change nothing")
 	fs.BoolVar(&cfg.yes, "yes", false, "skip the confirmation prompt")
-	cacheFlag := fs.String("cache", "", "lookup cache `file` (default "+cacheFileName+" next to the --xml file)")
+	fs.BoolVar(&cfg.musicBrainz, flagMusicBrainz, false, "also ask MusicBrainz when Discogs has no usable match; it currently supplies only a year and can be slow")
+	fs.StringVar(&cfg.cache, "cache", "", "lookup cache `file` (default "+cacheFileName+" next to the --xml file)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dj enrich [flags]")
-		fmt.Fprintln(stderr, "looks tracks up on Discogs, and on MusicBrainz when Discogs has no usable match")
+		fmt.Fprintf(stderr, "looks tracks up on Discogs; with --%s, also on MusicBrainz when Discogs has no usable match\n", flagMusicBrainz)
 		fmt.Fprintf(stderr, "needs a Discogs personal token in $%s\n", TokenEnv)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
+			return cfg, exitOK, false
 		}
-		return exitStopped
+		return cfg, exitStopped, false
 	}
 	if fs.NArg() != 0 {
 		fs.Usage()
-		return exitStopped
+		return cfg, exitStopped, false
+	}
+	return cfg, exitOK, true
+}
+
+// Run executes the enrich subcommand and returns a process exit code.
+func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
+	cfg, code, ok := parseFlags(args, stderr)
+	if !ok {
+		return code
 	}
 
 	token := os.Getenv(TokenEnv)
@@ -68,7 +85,7 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		fmt.Fprintf(stderr, "dj enrich: %s is not set; create a token at discogs.com/settings/developers\n", TokenEnv)
 		return exitStopped
 	}
-	cache, err := LoadCache(cachePath(*cacheFlag, cfg.xmlPath))
+	cache, err := LoadCache(cachePath(cfg.cache, cfg.xmlPath))
 	if err != nil {
 		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
 		return exitStopped
@@ -81,8 +98,8 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	ctx, stop := interruptContext(context.Background())
 	defer stop()
 
-	src := realSources(token, cache)
-	code := execute(ctx, cfg, src, stdout, stderr, stdin)
+	src := realSources(token, cache, cfg.musicBrainz)
+	code = execute(ctx, cfg, src, stdout, stderr, stdin)
 	if err := cache.Save(); err != nil {
 		fmt.Fprintf(stderr, "dj enrich: saving the cache: %v\n", err)
 		if code == exitOK {
@@ -92,24 +109,34 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	return code
 }
 
-// realSources is what Run looks tracks up with: the real Discogs, then the
-// real MusicBrainz, chained and cached by lookupSource.
-func realSources(token string, cache *Cache) *Fallback {
+// realSources is what Run looks tracks up with: the real Discogs alone, or,
+// when musicBrainz is set (--musicbrainz), the real Discogs and then the real
+// MusicBrainz. Either way the sources are chained and cached by lookupSource.
+// MusicBrainz is asked for, not the default: its recording search gives no
+// genres and no label, only a year, and in the first real run it took 11 to 20
+// seconds and more to answer.
+func realSources(token string, cache *Cache, musicBrainz bool) *Fallback {
+	if !musicBrainz {
+		return lookupSource(NewDiscogs(token, ""), nil, cache)
+	}
 	return lookupSource(NewDiscogs(token, ""), NewMusicBrainz(""), cache)
 }
 
 // lookupSource is the chain a run asks: primary first, then fallback when
-// primary has no usable match. Each is cached by itself, under its own name,
-// inside the chain. So a primary match never reaches fallback, a cached primary
-// no-match is not asked again, and an answer from fallback is never stored as
-// primary's: when primary fails nothing of it is cached and the next run asks
-// it again. A fallback that stays throttled is switched off for the rest of the
-// run (see Fallback) instead of stopping it.
+// primary has no usable match. A nil fallback leaves primary alone in the
+// chain, which then has primary's name. Each is cached by itself, under its
+// own name, inside the chain. So a primary match never reaches fallback, a
+// cached primary no-match is not asked again, and an answer from fallback is
+// never stored as primary's: when primary fails nothing of it is cached and
+// the next run asks it again. A fallback that stays throttled or keeps failing
+// is switched off for the rest of the run (see Fallback) instead of stopping
+// it or failing lookups.
 func lookupSource(primary, fallback Source, cache *Cache) *Fallback {
-	return &Fallback{Sources: []Source{
-		&Cached{Inner: primary, Cache: cache, SaveEvery: saveEvery},
-		&Cached{Inner: fallback, Cache: cache, SaveEvery: saveEvery},
-	}}
+	chain := &Fallback{Sources: []Source{&Cached{Inner: primary, Cache: cache, SaveEvery: saveEvery}}}
+	if fallback != nil {
+		chain.Sources = append(chain.Sources, &Cached{Inner: fallback, Cache: cache, SaveEvery: saveEvery})
+	}
+	return chain
 }
 
 // What execute tells the user when it stops early.
@@ -119,23 +146,23 @@ const (
 	msgInterrupted = "interrupted; saving the lookups so far"
 	msgThrottled   = "try again later (the lookups so far are cached)"
 	msgNoWrites    = "writing tags is not available yet; re-run with --dry-run"
-	// After the name of a source the chain switched off.
-	msgSwitchedOff = "kept answering that it is rate-limiting or unavailable and was not asked again; tracks it would have answered will be retried on the next run (nothing was cached for them)"
+	// A switched-off source is reported as "<name> <msgSwitchedOff>: <why>;
+	// <msgRetriedNextRun>".
+	msgSwitchedOff    = "is not asked again in this run"
+	msgRetriedNextRun = "nothing was cached for the tracks it would have answered; they will be retried on the next run"
 )
 
 // switcher is a source that may stop asking some of its sources during a run,
 // as a Fallback does.
 type switcher interface {
-	SwitchedOff() []string
+	SwitchedOff() []SwitchOff
+	OnSwitchOff(func(SwitchOff))
 }
 
-// reportSwitchedOff says, one line for each, which sources src stopped asking.
-func reportSwitchedOff(stderr io.Writer, src Source) {
-	if s, ok := src.(switcher); ok {
-		for _, name := range s.SwitchedOff() {
-			fmt.Fprintf(stderr, "dj enrich: %s %s\n", name, msgSwitchedOff)
-		}
-	}
+// reportSwitchOff says on one line that a source is not asked any more, and
+// why.
+func reportSwitchOff(stderr io.Writer, off SwitchOff) {
+	fmt.Fprintf(stderr, "dj enrich: %s %s: %s; %s\n", cell(off.Source), msgSwitchedOff, cell(off.Reason), msgRetriedNextRun)
 }
 
 // interruptContext returns a context that is cancelled by the first Ctrl-C.
@@ -197,6 +224,11 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 	}
 	fmt.Fprintf(stdout, "%d tracks to look up\n", len(tracks))
 
+	// Said as it happens: the summary may be a long way off.
+	sw, _ := src.(switcher)
+	if sw != nil {
+		sw.OnSwitchOff(func(off SwitchOff) { reportSwitchOff(stderr, off) })
+	}
 	plan, err := Build(ctx, tracks, src, func(done, total int) {
 		fmt.Fprintf(stderr, "  %d/%d looked up\n", done, total)
 	})
@@ -224,7 +256,12 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 	if err := Summary(stdout, plan); err != nil {
 		return fail(err)
 	}
-	reportSwitchedOff(stderr, src)
+	// And once more where it will be read with the plan.
+	if sw != nil {
+		for _, off := range sw.SwitchedOff() {
+			reportSwitchOff(stderr, off)
+		}
+	}
 
 	fmt.Fprintln(stdout, "\nThis was a dry run. No tags were changed.")
 	if len(plan.Failed) > 0 {

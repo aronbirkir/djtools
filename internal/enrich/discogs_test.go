@@ -287,7 +287,7 @@ func TestSleepReturnsAtOnceWhenTheContextIsCancelled(t *testing.T) {
 	cancel()
 	done := make(chan error, 1)
 	// The default sleep, as newFetcher installs it.
-	go func() { done <- newFetcher(0, 0).Sleep(ctx, 150*time.Millisecond) }()
+	go func() { done <- newFetcher(0, 0, 0).Sleep(ctx, 150*time.Millisecond) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
@@ -303,7 +303,7 @@ func TestSleepWaitsTheWholeDurationWhileTheContextLives(t *testing.T) {
 	// from a return.
 	const d = 20 * time.Millisecond
 	start := time.Now()
-	err := newFetcher(0, 0).Sleep(context.Background(), d)
+	err := newFetcher(0, 0, 0).Sleep(context.Background(), d)
 	if elapsed := time.Since(start); err != nil || elapsed < d {
 		t.Errorf("Sleep returned %v after %v; want nil after at least %v", err, elapsed, d)
 	}

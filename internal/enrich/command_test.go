@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // collection is a temporary rekordbox export plus the music folder it points at.
@@ -530,18 +532,116 @@ func TestADiscogsFailureIsNotAnsweredByMusicBrainzNorCached(t *testing.T) {
 
 func TestAMusicBrainzFailureKeepsTheDiscogsAnswerCached(t *testing.T) {
 	s := newSources(t)
-	boom := errors.New("network down")
-	s.musicbrainz.err = boom
-	if got, err := s.lookup(t); got != nil || !errors.Is(err, boom) {
-		t.Errorf("got %v, %v; want MusicBrainz's error", got, err)
+	s.musicbrainz.err = errors.New("network down")
+	// The lookup is answered with what Discogs gave: here, nothing.
+	if got, err := s.lookup(t); got != nil || err != nil {
+		t.Errorf("got %v, %v; want Discogs's no-match and no error", got, err)
+	}
+	if _, ok := s.cache.Entries[cacheKey(s.musicbrainz, testQuery)]; ok {
+		t.Error("the cache holds a MusicBrainz entry for a lookup MusicBrainz failed")
 	}
 	s.reload(t)
 	s.musicbrainz.err = nil
-	if got, err := s.lookup(t); got != nil || err != nil {
-		t.Errorf("got %v, %v; want a no-match", got, err)
+	fromMB := []Candidate{{Source: SourceMusicBrainz, Artist: testArtist, Title: testTitle, Year: 2015}}
+	s.musicbrainz.results[testQuery] = fromMB
+	if got, err := s.lookup(t); err != nil || !reflect.DeepEqual(got, fromMB) {
+		t.Errorf("got %v, %v; want the MusicBrainz match on the next run", got, err)
 	}
 	// Only the failed half is repeated.
 	s.wantCalls(t, "rerun", 1, 2)
+}
+
+// The real MusicBrainz source, with a server that never answers, behind a
+// Discogs that knows nothing: what the first real run met. No lookup fails,
+// each costs one short timeout, and after maxFallbackFailures of them
+// MusicBrainz is left alone.
+func TestAMusicBrainzThatTimesOutIsSwitchedOffAndFailsNoLookup(t *testing.T) {
+	mb, mbCalls := newHangingMB(t)
+	discogs := &fakeSource{name: SourceDiscogs}
+	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
+	chain := lookupSource(discogs, mb, cache)
+	qs := queriesFor(maxFallbackFailures + 2)
+	for i, q := range qs {
+		if got, err := chain.Lookup(context.Background(), q); got != nil || err != nil {
+			t.Errorf("lookup %d: got %v, %v; want Discogs's no-match and no error", i, got, err)
+		}
+	}
+	if discogs.calls != len(qs) || *mbCalls != maxFallbackFailures {
+		t.Errorf("%d Discogs and %d MusicBrainz requests; want %d and %d", discogs.calls, *mbCalls, len(qs), maxFallbackFailures)
+	}
+	if got := offNames(chain); !reflect.DeepEqual(got, []string{SourceMusicBrainz}) {
+		t.Errorf("switched off %v, want %s", got, SourceMusicBrainz)
+	}
+	for key := range cache.Entries {
+		if strings.HasPrefix(key, SourceMusicBrainz) {
+			t.Errorf("the cache holds %q for a source that never answered", key)
+		}
+	}
+	if len(cache.Entries) != len(qs) {
+		t.Errorf("%d cache entries, want Discogs's %d answers", len(cache.Entries), len(qs))
+	}
+}
+
+// linesWith is the lines of s that mention want.
+func linesWith(s, want string) []string {
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, want) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// The owner is told that a source was switched off when it happens, not only
+// under a summary that may be an hour away, and reminded there.
+func TestASwitchOffIsReportedWhenItHappensAndAgainAfterTheSummary(t *testing.T) {
+	c, _ := newCollection(t)
+	const reason = "connection refused"
+	discogs := &fakeSource{name: SourceDiscogs}
+	mb := &fakeSource{name: SourceMusicBrainz, err: errors.New(reason + "\x1b[31m")}
+	chain := &Fallback{Sources: []Source{discogs, mb}}
+	// The collection has two tracks to look up: one failure each.
+	if maxFallbackFailures != 2 {
+		t.Fatalf("maxFallbackFailures = %d; this collection has 2 tracks that are looked up", maxFallbackFailures)
+	}
+	cfg := c.config()
+	cfg.dryRun = true
+
+	// One writer for both streams, to see the order they are written in.
+	var both bytes.Buffer
+	if code := execute(context.Background(), cfg, chain, &both, &both, strings.NewReader("")); code != exitOK {
+		t.Fatalf("exit %d:\n%s", code, both.String())
+	}
+	out := both.String()
+	var summary bytes.Buffer
+	// Neither track gets a match; the complete one is not selected at all.
+	if err := Summary(&summary, &Plan{Skipped: []Skip{{}, {}}}); err != nil {
+		t.Fatal(err)
+	}
+	totals := strings.TrimSpace(summary.String()[strings.LastIndex(strings.TrimSpace(summary.String()), "\n")+1:])
+	notices := linesWith(out, SourceMusicBrainz+" "+msgSwitchedOff)
+	at := strings.Index(out, totals)
+	if at < 0 {
+		t.Fatalf("the output lacks the totals %q:\n%s", totals, out)
+	}
+	if len(notices) != 2 || strings.Index(out, notices[0]) > at || strings.LastIndex(out, notices[1]) < at {
+		t.Fatalf("want %s reported as switched off once before the totals and once after:\n%s", SourceMusicBrainz, out)
+	}
+	for _, line := range notices {
+		for _, want := range []string{reason, msgRetriedNextRun} {
+			if !strings.Contains(line, want) {
+				t.Errorf("the notice lacks %q: %q", want, line)
+			}
+		}
+		if strings.ContainsFunc(line, unicode.IsControl) {
+			t.Errorf("the notice carries control characters: %q", line)
+		}
+	}
+	// The failed fallback is not a failed lookup.
+	if strings.Contains(out, ReasonLookupFailed) {
+		t.Errorf("a failing fallback was reported as a failed lookup:\n%s", out)
+	}
 }
 
 // The whole dry run over the real sources, each answered by a local server:
@@ -643,11 +743,10 @@ func TestABusyMusicBrainzDoesNotStopTheRun(t *testing.T) {
 	if strings.Contains(out, ReasonLookupFailed) {
 		t.Errorf("a busy fallback was reported as a failed lookup:\n%s", out)
 	}
-	if !strings.Contains(errOut, SourceMusicBrainz) {
-		t.Errorf("stderr = %q; want it to say %s was switched off", errOut, SourceMusicBrainz)
-	}
-	if !oneLine(errOut, SourceMusicBrainz+" "+msgSwitchedOff) {
-		t.Errorf("stderr = %q; want one line naming %s with %q", errOut, SourceMusicBrainz, msgSwitchedOff)
+	// Said when it happens and again after the summary, with the reason.
+	notices := linesWith(errOut, SourceMusicBrainz+" "+msgSwitchedOff)
+	if len(notices) != 2 || notices[0] != notices[1] || !strings.Contains(notices[0], ErrThrottled.Error()) || !strings.Contains(notices[0], msgRetriedNextRun) {
+		t.Errorf("stderr = %q; want two lines naming %s with %q, %q and %q", errOut, SourceMusicBrainz, msgSwitchedOff, ErrThrottled, msgRetriedNextRun)
 	}
 	// The Discogs no-matches are kept; nothing is filed under MusicBrainz, so
 	// the next run asks it for both tracks.
@@ -678,8 +777,8 @@ func TestAThrottledMusicBrainzIsSwitchedOffAndNothingIsCachedForIt(t *testing.T)
 		t.Errorf("next lookup: got %v, %v; want a no-match", got, err)
 	}
 	s.wantCalls(t, "MusicBrainz throttled", 2, 1)
-	if got, want := chain.SwitchedOff(), []string{SourceMusicBrainz}; len(got) != 1 || got[0] != want[0] {
-		t.Errorf("SwitchedOff() = %v, want %v", got, want)
+	if got, want := offNames(chain), []string{SourceMusicBrainz}; !reflect.DeepEqual(got, want) {
+		t.Errorf("switched off %v, want %v", got, want)
 	}
 	for _, q := range []Query{testQuery, other} {
 		if _, ok := s.cache.Entries[cacheKey(s.musicbrainz, q)]; ok {
@@ -720,11 +819,74 @@ func TestErrThrottledCoversAnOutage(t *testing.T) {
 	}
 }
 
-// What Run asks: Discogs, then MusicBrainz, each cached by itself in the one
-// cache. Nothing is looked up here, so nothing is sent.
-func TestRunAsksDiscogsThenMusicBrainzEachThroughTheCache(t *testing.T) {
+// What Run asks unless told otherwise: Discogs alone, through the cache.
+// MusicBrainz supplies only a year and can be slow, so it is asked for.
+// Nothing is looked up here, so nothing is sent.
+func TestRunAsksDiscogsAloneByDefault(t *testing.T) {
 	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
-	chain := realSources(testToken, cache)
+	chain := realSources(testToken, cache, false)
+	if got := chain.Name(); got != SourceDiscogs {
+		t.Errorf("Name() = %q, want %q alone", got, SourceDiscogs)
+	}
+	if len(chain.Sources) != 1 {
+		t.Fatalf("%d sources in the chain, want 1", len(chain.Sources))
+	}
+	cached, ok := chain.Sources[0].(*Cached)
+	if !ok || cached.Cache != cache || cached.SaveEvery != saveEvery {
+		t.Fatalf("the source is a %T; want Discogs saved to the run's cache every %d lookups", chain.Sources[0], saveEvery)
+	}
+	if d, ok := cached.Inner.(*Discogs); !ok || d.BaseURL != discogsBase || d.Token != testToken {
+		t.Errorf("the source is not the real Discogs with the run's token")
+	}
+	if strings.Contains(chain.Name(), testToken) {
+		t.Error("the chain's name carries the token")
+	}
+}
+
+// The flag is off unless given, and it is what Run hands to realSources.
+func TestTheMusicBrainzFlagIsOffByDefault(t *testing.T) {
+	var e bytes.Buffer
+	cfg, _, ok := parseFlags([]string{"--dry-run"}, &e)
+	if !ok || cfg.musicBrainz {
+		t.Errorf("without the flag: ok %v, musicBrainz %v; want it off (stderr %q)", ok, cfg.musicBrainz, e.String())
+	}
+	cfg, _, ok = parseFlags([]string{"--dry-run", "--" + flagMusicBrainz}, &e)
+	if !ok || !cfg.musicBrainz {
+		t.Errorf("with --%s: ok %v, musicBrainz %v; want it on (stderr %q)", flagMusicBrainz, ok, cfg.musicBrainz, e.String())
+	}
+}
+
+// The help must not promise MusicBrainz by default, and says what asking it
+// costs.
+func TestHelpSaysMusicBrainzIsOptional(t *testing.T) {
+	var o, e bytes.Buffer
+	if code := Run([]string{"--help"}, &o, &e, strings.NewReader("")); code != exitOK {
+		t.Fatalf("exit %d", code)
+	}
+	var flagHelp string
+	lines := strings.Split(e.String(), "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "-"+flagMusicBrainz) && i+1 < len(lines) {
+			flagHelp = strings.ToLower(lines[i+1])
+		}
+	}
+	for _, want := range []string{"year", "slow"} {
+		if !strings.Contains(flagHelp, want) {
+			t.Errorf("the help for --%s does not say %q: %q\n%s", flagMusicBrainz, want, flagHelp, e.String())
+		}
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "looks tracks up") && strings.Contains(strings.ToLower(line), SourceMusicBrainz) && !strings.Contains(line, "--"+flagMusicBrainz) {
+			t.Errorf("the usage promises MusicBrainz without naming --%s: %q", flagMusicBrainz, line)
+		}
+	}
+}
+
+// With --musicbrainz: Discogs, then MusicBrainz, each cached by itself in the
+// one cache.
+func TestRunAsksDiscogsThenMusicBrainzEachThroughTheCacheWhenAsked(t *testing.T) {
+	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
+	chain := realSources(testToken, cache, true)
 	if got, want := chain.Name(), SourceDiscogs+fallbackNameSeparator+SourceMusicBrainz; got != want {
 		t.Errorf("Name() = %q, want %q", got, want)
 	}

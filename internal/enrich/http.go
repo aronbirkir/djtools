@@ -49,9 +49,13 @@ type fetcher struct {
 	last        time.Time
 }
 
-func newFetcher(interval, retryWait time.Duration) fetcher {
+// newFetcher returns a fetcher whose requests are given up on after timeout:
+// the whole of one request, from connecting to the last byte of the body. Each
+// source names its own (discogsTimeout, mbTimeout); a test sets a tiny one on
+// Client.
+func newFetcher(interval, retryWait, timeout time.Duration) fetcher {
 	return fetcher{
-		Client:    &http.Client{Timeout: 30 * time.Second},
+		Client:    &http.Client{Timeout: timeout},
 		UserAgent: UserAgent,
 		Interval:  interval,
 		RetryWait: retryWait,
