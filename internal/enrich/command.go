@@ -1,0 +1,141 @@
+package enrich
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+
+	"github.com/aronbirkir/djtools/internal/rekordbox"
+)
+
+// Exit codes, matching dj prune and dj rename.
+const (
+	exitOK      = 0
+	exitStopped = 1 // declined, usage error, missing token, unreadable XML
+	exitPartial = 2 // some lookups or writes failed
+)
+
+// saveEvery is how many new lookups pass between cache saves, so an
+// interrupted run loses at most this many.
+const saveEvery = 25
+
+type config struct {
+	xmlPath, musicDir, folder string
+	limit                     int
+	dryRun, yes               bool
+}
+
+// Run executes the enrich subcommand and returns a process exit code.
+func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
+	fs := flag.NewFlagSet("enrich", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var cfg config
+	fs.StringVar(&cfg.xmlPath, "xml", "rekordbox.xml", "rekordbox XML export")
+	fs.StringVar(&cfg.musicDir, "music", "music", "music folder")
+	fs.StringVar(&cfg.folder, "folder", "", "only tracks under this folder")
+	fs.IntVar(&cfg.limit, "limit", 0, "look at no more than this many tracks (0 means all)")
+	fs.BoolVar(&cfg.dryRun, "dry-run", false, "show the plan, change nothing")
+	fs.BoolVar(&cfg.yes, "yes", false, "skip the confirmation prompt")
+	cachePath := fs.String("cache", "enrich-cache.json", "lookup cache file")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage: dj enrich [flags]")
+		fmt.Fprintf(stderr, "needs a Discogs personal token in $%s\n", TokenEnv)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		return exitStopped
+	}
+	if fs.NArg() != 0 {
+		fs.Usage()
+		return exitStopped
+	}
+
+	token := os.Getenv(TokenEnv)
+	if token == "" {
+		fmt.Fprintf(stderr, "dj enrich: %s is not set; create a token at discogs.com/settings/developers\n", TokenEnv)
+		return exitStopped
+	}
+	cache, err := LoadCache(*cachePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		return exitStopped
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	src := &Cached{Inner: NewDiscogs(token, ""), Cache: cache, SaveEvery: saveEvery}
+	code := execute(ctx, cfg, src, stdout, stderr, stdin)
+	if err := cache.Save(); err != nil {
+		fmt.Fprintf(stderr, "dj enrich: saving the cache: %v\n", err)
+		if code == exitOK {
+			code = exitPartial
+		}
+	}
+	return code
+}
+
+// execute is Run after flags and credentials: it takes the source as a
+// parameter so tests can supply a fake.
+func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writer, stdin io.Reader) int {
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		return exitStopped
+	}
+	f, err := os.Open(cfg.xmlPath)
+	if err != nil {
+		return fail(err)
+	}
+	coll, err := rekordbox.Parse(f)
+	f.Close()
+	if err != nil {
+		return fail(err)
+	}
+	musicDir, err := filepath.Abs(cfg.musicDir)
+	if err != nil {
+		return fail(err)
+	}
+	folder := ""
+	if cfg.folder != "" {
+		if folder, err = filepath.Abs(cfg.folder); err != nil {
+			return fail(err)
+		}
+	}
+
+	tracks := Select(coll, musicDir, rekordbox.CurrentHost(), folder)
+	if cfg.limit > 0 && len(tracks) > cfg.limit {
+		tracks = tracks[:cfg.limit]
+	}
+	fmt.Fprintf(stdout, "%d tracks to look up\n", len(tracks))
+
+	plan, err := Build(ctx, tracks, src, func(done, total int) {
+		fmt.Fprintf(stderr, "  %d/%d looked up\n", done, total)
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			fmt.Fprintln(stderr, "dj enrich: interrupted; the lookups so far are saved")
+			return exitStopped
+		}
+		return fail(err)
+	}
+	if err := Summary(stdout, plan); err != nil {
+		return fail(err)
+	}
+
+	if !cfg.dryRun {
+		fmt.Fprintln(stderr, "dj enrich: writing tags is not available yet; re-run with --dry-run")
+		return exitStopped
+	}
+	fmt.Fprintln(stdout, "\nThis was a dry run. No tags were changed.")
+	if len(plan.Failed) > 0 {
+		return exitPartial
+	}
+	return exitOK
+}
