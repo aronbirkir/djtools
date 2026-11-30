@@ -79,6 +79,15 @@ func TestDryRunShowsThePlanAndChangesNothing(t *testing.T) {
 	c, src := newCollection(t)
 	cfg := c.config()
 	cfg.dryRun = true
+	files := []string{c.strong, c.medium, c.complete, c.xml}
+	before := map[string][]byte{}
+	for _, path := range files {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[path] = b
+	}
 	code, out, errOut := run(t, cfg, src, "")
 	if code != exitOK {
 		t.Fatalf("exit %d: %s", code, errOut)
@@ -86,8 +95,14 @@ func TestDryRunShowsThePlanAndChangesNothing(t *testing.T) {
 	if !strings.Contains(out, "Deep House") {
 		t.Errorf("output lacks the proposed genre:\n%s", out)
 	}
-	if got := readBack(t, c.strong).Genre; got != GenericGenres[0] {
-		t.Errorf("dry run changed the genre to %q", got)
+	for _, path := range files {
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(after, before[path]) {
+			t.Errorf("the dry run changed %s", filepath.Base(path))
+		}
 	}
 }
 
@@ -199,16 +214,16 @@ func TestLimitAndFolderNarrowTheRun(t *testing.T) {
 	cfg.dryRun = true
 	cfg.limit = 1
 	_, out, _ := run(t, cfg, src, "")
-	if strings.Contains(out, "Medium Track") && strings.Contains(out, "Strong Track") {
-		t.Errorf("--limit 1 should look at one track only:\n%s", out)
+	if src.calls != 1 {
+		t.Errorf("--limit 1 looked up %d tracks, want 1:\n%s", src.calls, out)
 	}
 
 	cfg = c.config()
 	cfg.dryRun = true
 	cfg.folder = filepath.Join(c.music, "nowhere")
 	_, out, _ = run(t, cfg, src, "")
-	if strings.Contains(out, "Track") {
-		t.Errorf("a folder with no tracks should list none:\n%s", out)
+	if src.calls != 1 || strings.Contains(out, "Track") {
+		t.Errorf("a folder with no tracks should look none up (%d lookups in all, want 1) and list none:\n%s", src.calls, out)
 	}
 }
 
