@@ -90,12 +90,27 @@ func TestBuildLeavesCompleteFilesAlone(t *testing.T) {
 	}
 }
 
-func TestBuildSkipsWeakMatches(t *testing.T) {
-	weak := Candidate{Artist: "Somebody Else", Styles: []string{"Techno"}, Year: 2001}
+func TestBuildSkipsWeakMatchesAndSaysHowWeak(t *testing.T) {
+	// One word of four in common with the query's artist: a score of 0.25.
+	weak := Candidate{Artist: "Test Somebody Else", Styles: []string{"Techno"}, Year: 2001}
 	src := &fakeSource{results: map[Query][]Candidate{testQuery: {weak}}}
 	p := buildOne(t, Fields{}, src)
-	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonNoMatch) {
-		t.Errorf("entries %d skipped %v", len(p.Entries), p.Skipped)
+	if len(p.Entries) != 0 || len(p.Skipped) != 1 {
+		t.Fatalf("entries %d skipped %v", len(p.Entries), p.Skipped)
+	}
+	reason := p.Skipped[0].Reason
+	if !strings.HasPrefix(reason, ReasonWeakMatch) {
+		t.Errorf("reason = %q, want %q", reason, ReasonWeakMatch)
+	}
+	if !strings.Contains(reason, "0.25") || !strings.Contains(reason, weak.Artist) {
+		t.Errorf("reason = %q, want the score (0.25) and the candidate's artist", reason)
+	}
+}
+
+func TestBuildSkipsTracksTheSourceFindsNothingFor(t *testing.T) {
+	p := buildOne(t, Fields{}, &fakeSource{})
+	if len(p.Skipped) != 1 || p.Skipped[0].Reason != ReasonNoResults {
+		t.Errorf("skipped %v, want one with reason %q", p.Skipped, ReasonNoResults)
 	}
 }
 
@@ -105,7 +120,10 @@ func TestBuildKeepsMediumMatchesMarkedMedium(t *testing.T) {
 	src := &fakeSource{results: map[Query][]Candidate{testQuery: {c}}}
 	p := buildOne(t, Fields{}, src)
 	if len(p.Entries) != 1 || p.Entries[0].Band != BandMedium {
-		t.Errorf("entries %+v", p.Entries)
+		t.Fatalf("entries %+v", p.Entries)
+	}
+	if p.Entries[0].Matched != c.Artist {
+		t.Errorf("Matched = %q, want the candidate's artist %q", p.Entries[0].Matched, c.Artist)
 	}
 }
 
