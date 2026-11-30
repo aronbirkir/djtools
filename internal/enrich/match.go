@@ -180,11 +180,13 @@ const releaseTrackSeparator = " / "
 // isSingle reports whether c's release carries the title itself, compared as
 // titles are (brackets dropped): the track's own single, not an album or a
 // compilation it is on. A single that names several tracks ("A / B", see
-// releaseTrackSeparator) is one when any of them is the title. A candidate with
-// no release title (MusicBrainz's) is never one.
+// releaseTrackSeparator) is one when any of them is the title. A track whose own
+// title carries a bracket that is not neutral ("Levels (Some Remix)") is
+// another version, not the title's single; neutral ones ("(Radio Edit)") do not
+// matter. A candidate with no release title (MusicBrainz's) is never one.
 func isSingle(title string, c Candidate) bool {
 	for _, part := range releaseParts(c.Release) {
-		if similarity(title, part) >= StrongThreshold {
+		if !isVersionTitle(part) && similarity(title, part) >= StrongThreshold {
 			return true
 		}
 	}

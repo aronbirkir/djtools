@@ -507,6 +507,33 @@ func TestIsTrackSplitsAMultiTrackRelease(t *testing.T) {
 	}
 }
 
+// A release named as a remix is another version: it is not the single of the
+// plain title, whatever it is compared with.
+func TestARemixReleaseIsNotTheSingleOfThePlainTitle(t *testing.T) {
+	join := func(parts ...string) string { return strings.Join(parts, releaseTrackSeparator) }
+	tests := []struct {
+		name, title, release string
+		want                 bool
+	}{
+		{"plain", "Levels", "Levels", true},
+		{"a neutral bracket", "Levels", "Levels (Radio Edit)", true},
+		{"a remix", "Levels", "Levels (Some Remix)", false},
+		{"a square-bracketed remix", "Levels", "Levels [Some Remix]", false},
+		{"a neutral query bracket, a remix release", "Levels (Original Mix)", "Levels (Some Remix)", false},
+		{"a remix and a neutral bracket", "Levels", "Levels (Some Remix) (Radio Edit)", false},
+		{"a remix part beside the plain one", "Levels", join("Levels (Some Remix)", "Levels"), true},
+		{"a remix part beside another track", "Levels", join("Levels (Some Remix)", "Other"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Candidate{Artist: "A", Release: tc.release}
+			if got := isTrack(Query{Artist: "A", Title: tc.title}, c); got != tc.want {
+				t.Errorf("isTrack(%q, release %q) = %v, want %v", tc.title, tc.release, got, tc.want)
+			}
+		})
+	}
+}
+
 // Among equal scores a release of the track goes before any album, whatever
 // the album's popularity or year; with none, the order is as it was.
 func TestRankPrefersTheReleaseThatIsTheTrack(t *testing.T) {
