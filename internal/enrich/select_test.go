@@ -18,6 +18,10 @@ func TestSelect(t *testing.T) {
 		{TrackID: "6", Location: loc("/C:/music/win.mp3"), Genre: ""},
 		{TrackID: "7", Location: loc("/elsewhere/x.mp3"), Genre: ""},
 		{TrackID: "8", Location: "tidal:tracks:1", Genre: ""},
+		{TrackID: "9", Location: loc("/music/bb/generic.mp3"), Genre: ""},
+		{TrackID: "10", Location: loc("/music/b/._appledouble.mp3"), Genre: ""},
+		{TrackID: "11", Location: loc("/music/b/blanklabel.mp3"), Genre: "Deep House", Label: " \t", Year: 2001},
+		{TrackID: "12", Location: loc("/music/b/nolabel.mp3"), Genre: "", Artist: "duplicate"},
 	}}
 
 	ids := func(ts []Track) []string {
@@ -40,18 +44,41 @@ func TestSelect(t *testing.T) {
 	}
 
 	got := Select(c, music, rekordbox.HostPOSIX, "")
-	if want := []string{"1", "3", "4"}; !equal(ids(got), want) {
+	if want := []string{"1", "3", "4", "9", "11"}; !equal(ids(got), want) {
 		t.Errorf("Select = %v, want %v", ids(got), want)
 	}
 	if got[0].Path != "/music/a/generic.mp3" {
 		t.Errorf("Path = %q", got[0].Path)
 	}
 	got = Select(c, music, rekordbox.HostPOSIX, "/music/b")
-	if want := []string{"3", "4"}; !equal(ids(got), want) {
+	if want := []string{"3", "4", "11"}; !equal(ids(got), want) {
 		t.Errorf("Select with folder = %v, want %v", ids(got), want)
 	}
 	got = Select(c, music, rekordbox.HostPOSIX, "/music/B")
-	if len(got) != 2 {
-		t.Errorf("folder match must ignore case, got %v", ids(got))
+	if want := []string{"3", "4", "11"}; !equal(ids(got), want) {
+		t.Errorf("folder match must ignore case, got %v, want %v", ids(got), want)
+	}
+}
+
+func TestWithin(t *testing.T) {
+	tests := []struct {
+		name, path, dir string
+		want            bool
+	}{
+		{"inside", "/music/b/x.mp3", "/music/b", true},
+		{"sibling with shared prefix", "/music/bb/x.mp3", "/music/b", false},
+		{"root contains everything", "/music/b/x.mp3", "/", true},
+		{"trailing separator on dir", "/music/b/x.mp3", "/music/b/", true},
+		{"case", "/music/B/x.mp3", "/music/b", true},
+		{"NFC path, NFD dir", "/music/Bj\u00f6rk/x.mp3", "/music/Bjo\u0308rk", true},
+		{"NFD path, NFC dir", "/music/Bjo\u0308rk/x.mp3", "/music/Bj\u00f6rk", true},
+		{"the dir itself", "/music/b", "/music/b", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := within(tc.path, tc.dir); got != tc.want {
+				t.Errorf("within(%q, %q) = %v, want %v", tc.path, tc.dir, got, tc.want)
+			}
+		})
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/aronbirkir/djtools/internal/rekordbox"
 )
 
@@ -20,6 +22,7 @@ type Track struct {
 // a cheap pre-filter on the XML; Build re-checks each file's own tags.
 func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folder string) []Track {
 	var out []Track
+	seen := map[string]bool{}
 	for _, t := range c.Tracks {
 		loc := rekordbox.ClassifyLocation(t.Location, musicDir, host)
 		if loc.Kind != rekordbox.KindLocal {
@@ -31,7 +34,17 @@ func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folde
 		if folder != "" && !within(loc.Path, folder) {
 			continue
 		}
-		if !IsGeneric(t.Genre) && t.Label != "" && t.Year != 0 {
+		// AppleDouble sidecars ("._x.mp3") are not music; rename skips them too.
+		if strings.HasPrefix(filepath.Base(loc.Path), ".") {
+			continue
+		}
+		// The same file listed twice yields one Track; the first entry wins.
+		key := fold(loc.Path)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if !IsGeneric(t.Genre) && strings.TrimSpace(t.Label) != "" && t.Year != 0 {
 			continue
 		}
 		out = append(out, Track{ID: t.TrackID, Path: loc.Path, Artist: t.Artist, Title: t.Name})
@@ -39,7 +52,21 @@ func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folde
 	return out
 }
 
+// within reports whether path is dir or sits inside it. Both are folded the
+// way rename folds names (NFC, lower case), so differently spelled forms of the
+// same folder agree.
 func within(path, dir string) bool {
-	p, d := strings.ToLower(filepath.Clean(path)), strings.ToLower(filepath.Clean(dir))
-	return p == d || strings.HasPrefix(p, d+string(filepath.Separator))
+	p, d := fold(filepath.Clean(path)), fold(filepath.Clean(dir))
+	if p == d {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(d, sep) { // the root already ends in one
+		d += sep
+	}
+	return strings.HasPrefix(p, d)
+}
+
+func fold(p string) string {
+	return strings.ToLower(norm.NFC.String(p))
 }
