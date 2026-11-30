@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -171,20 +172,26 @@ func TestBuildSkipsUnreadableFiles(t *testing.T) {
 }
 
 func TestBuildReportsProgress(t *testing.T) {
+	// Three intervals and one track more: a call at every multiple of
+	// progressEvery, none at the start and none in between.
+	const intervals = 3
 	dir := t.TempDir()
 	var tracks []Track
-	for i := 0; i <= progressEvery; i++ {
+	for i := 0; i <= intervals*progressEvery; i++ {
 		tracks = append(tracks, Track{Path: filepath.Join(dir, "missing.mp3")})
 	}
-	var seen []int
+	var seen, want []int
+	for n := 1; n <= intervals; n++ {
+		want = append(want, n*progressEvery)
+	}
 	Build(context.Background(), tracks, &fakeSource{}, func(done, total int) {
 		if total != len(tracks) {
 			t.Errorf("total = %d", total)
 		}
 		seen = append(seen, done)
 	})
-	if len(seen) != 1 || seen[0] != progressEvery {
-		t.Errorf("progress calls = %v", seen)
+	if !reflect.DeepEqual(seen, want) {
+		t.Errorf("progress calls = %v, want %v", seen, want)
 	}
 }
 

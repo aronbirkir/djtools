@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"syscall"
 	"testing"
 	"time"
@@ -35,7 +36,17 @@ func TestInterruptHelper(t *testing.T) {
 	io.Copy(io.Discard, os.Stdin) // the parent never closes it: hang
 }
 
+// childOutputTimeout bounds each wait for a line from the child, so a child
+// that says nothing fails the test in seconds.
+const childOutputTimeout = 5 * time.Second
+
 func TestASecondInterruptKills(t *testing.T) {
+	// A process started with SIGINT ignored (a background job of a
+	// non-interactive shell, say) hands that on to its children, and once the
+	// child stops listening it is back to ignoring: no Ctrl-C can kill it.
+	if signal.Ignored(os.Interrupt) {
+		t.Skip("SIGINT is ignored in this process, so the child would ignore it too")
+	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestInterruptHelper$")
 	cmd.Env = append(os.Environ(), interruptHelperEnv+"=1")
 	stdin, err := cmd.StdinPipe()
@@ -52,11 +63,22 @@ func TestASecondInterruptKills(t *testing.T) {
 	}
 	t.Cleanup(func() { cmd.Process.Kill() })
 
-	lines := bufio.NewScanner(stdout)
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		for sc := bufio.NewScanner(stdout); sc.Scan(); {
+			lines <- sc.Text()
+		}
+	}()
 	expect := func(want string) {
 		t.Helper()
-		if !lines.Scan() || lines.Text() != want {
-			t.Fatalf("child printed %q, want %q", lines.Text(), want)
+		select {
+		case got, ok := <-lines:
+			if !ok || got != want {
+				t.Fatalf("child printed %q (output open: %v), want %q", got, ok, want)
+			}
+		case <-time.After(childOutputTimeout):
+			t.Fatalf("child printed nothing for %v, want %q", childOutputTimeout, want)
 		}
 	}
 	expect(helperReady)

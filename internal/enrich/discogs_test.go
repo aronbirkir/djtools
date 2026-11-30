@@ -298,6 +298,41 @@ func TestSleepReturnsAtOnceWhenTheContextIsCancelled(t *testing.T) {
 	}
 }
 
+func TestSleepWaitsTheWholeDurationWhileTheContextLives(t *testing.T) {
+	// The one real wait in these tests: short, but long enough to tell a sleep
+	// from a return.
+	const d = 20 * time.Millisecond
+	start := time.Now()
+	err := newFetcher(0, 0).Sleep(context.Background(), d)
+	if elapsed := time.Since(start); err != nil || elapsed < d {
+		t.Errorf("Sleep returned %v after %v; want nil after at least %v", err, elapsed, d)
+	}
+}
+
+func TestBodyExcerptRemovesASecretThatStraddlesTheCut(t *testing.T) {
+	// The secret starts inside the first maxErrBody bytes and ends beyond them:
+	// cutting first would leave its first half in the excerpt, unredacted.
+	half := len(testToken) / 2
+	body := strings.Repeat("x", maxErrBody-half) + testToken + " and more"
+	got := bodyExcerpt([]byte(body), []string{testToken})
+	if strings.Contains(got, testToken[:half]) {
+		t.Errorf("the excerpt carries the start of the secret (%q): %q", testToken[:half], got)
+	}
+	if len(got) > maxErrBody {
+		t.Errorf("the excerpt is %d bytes, want at most %d", len(got), maxErrBody)
+	}
+}
+
+func TestBodyExcerptIgnoresAnEmptySecret(t *testing.T) {
+	// MusicBrainz has no credential, and a source may pass an unset one: an
+	// empty secret "found" between every two characters must change nothing.
+	body := []byte("plain words from the server")
+	got, want := bodyExcerpt(body, []string{""}), bodyExcerpt(body, nil)
+	if got != want || got != string(body) {
+		t.Errorf("with an empty secret the excerpt is %q, want it unchanged: %q", got, body)
+	}
+}
+
 func TestDiscogsStopsWhenTheRetryWaitIsCancelled(t *testing.T) {
 	calls := 0
 	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
