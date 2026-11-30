@@ -60,31 +60,50 @@ are to be confirmed against those files when writing the plan.)
 2. **Look up** by artist and title from the file's tags, falling back to the XML fields.
    Order: cache, then Discogs. Discogs is searched for masters first and for releases
    only when the masters have no usable match: a master carries the original's label
-   and year, a release is any one pressing. The title is searched as tagged, without
-   featuring credits, and then, if that finds nothing usable, without its bracketed
-   parts (`(Original Mix)`, `(… Remix)`), so one track takes up to four Discogs
-   requests. With `--musicbrainz`, MusicBrainz is asked next when Discogs has no usable
-   match; it is not asked by default.
-3. **Score** the best candidate. Artist names are compared without connective words
-   (`and`, `&`, `feat`, `the` and the like). Among equally good candidates, those few
-   people own are set aside first (less than a tenth of the most owned), then the
+   and year, a release is any one pressing. The artist is searched without its
+   featuring credit (`Daft Punk feat. Pharrell Williams` finds nothing, `Daft Punk`
+   does), and then, if that finds nothing usable, as the first of several artists
+   alone. The title is searched as tagged, without featuring credits, and then, if that
+   finds nothing usable, without its bracketed parts (`(Original Mix)`, `(… Remix)`).
+   One track takes up to eight Discogs requests. With `--musicbrainz`, MusicBrainz is
+   asked next when Discogs has no usable match; it is not asked by default.
+3. **Score** the best candidate, against the artist and title as tagged. Artist names
+   are compared without connective words (`and`, `&`, `feat`, `the` and the like).
+   Among equally good candidates, a release that is the track itself (the single, whose
+   title is the track's) goes before any album or compilation the track is on. Then
+   those few people own are set aside (less than a tenth of the most owned), then the
    earliest year wins. Strong: marked to apply. Medium: written to the review CSV.
-   Weak: skipped. A match found only by leaving a remix or version bracket out of the
-   search describes the original, not the tagged version: it is never strong, goes to
-   the review CSV with a note saying what was left out, and is shown with that note in
-   the table.
+   Weak: skipped.
+   - A track found only on an album gets that album's styles, which describe the whole
+     album: it is never strong, and goes to the review CSV with a note naming the
+     album.
+   - When the chosen release has no styles, the genre is taken from the next candidate
+     as good (another single when the chosen one is a single): that too is never
+     strong, and the note says where the genre is from. Label and year are never
+     borrowed.
+   - A title with a bracket that names another version (`(Seeb Remix)`, `(… Version)`;
+     not `(Original Mix)`, `(Radio Edit)`, `(Club Mix)` and the like) is matched only
+     by a release titled as that version. When only the original is found the track is
+     skipped, with a line naming the bracket and the original: nothing is proposed, not
+     even for review.
 4. **Show** a table of old vs new genre, label and year, in the aligned style of
-   `dj rename`.
+   `dj rename`, with the other styles the release offered beside the genre and the
+   note of any row that has one.
 5. **Apply** after confirmation, or after the user accepts rows in the review CSV.
 
 ## Write rules
 
-- **Genre:** write the first Discogs style. With no style, use the broad genre only if
+- **Genre:** write the first Discogs style of the release that is the track, when
+  there is one (the single, not the album). With no style, use the broad genre only if
   it is more specific than the current value. Replace only empty, `Dance`, `Other`,
   `Music`. Any other existing genre is never overwritten.
+- **Album-only and borrowed genres** are never written without review: the genre of a
+  track found only on an album, and a genre taken from another candidate because the
+  chosen release has no styles (see Data flow, step 3).
 - **Label, year:** written only when the field is empty. Existing values are kept.
-- **Remixes and other versions:** values found under the bare title, with a remix or
-  version bracket left out, are never written without review (see Data flow, step 3).
+- **Remixes and other versions:** a remix or other version is only enriched from a
+  release of that same version. When only the original is found, nothing is written
+  and nothing is proposed for review: the track is skipped (see Data flow, step 3).
 - Nothing else is changed.
 
 ## Flags
