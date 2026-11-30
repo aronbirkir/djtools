@@ -47,7 +47,7 @@ are to be confirmed against those files when writing the plan.)
 | `Source` interface | `Lookup(artist, title)` returns candidates with genre, styles, label, year | — |
 | `discogs`, `musicbrainz` | `Source` implementations | `Source` |
 | `match` | Scores a candidate: strong / medium / weak | — |
-| `cache` | Local file keyed by normalized artist+title, holding raw results | — |
+| `cache` | Local file keyed by source and normalized artist+title, holding the parsed candidates under a format version stamp; a file with another version is discarded | — |
 | `plan`, `review` | Old-vs-new table; review CSV read/write | `match`, `cache` |
 | `apply` | Writes ID3 tags with `bogem/id3v2` | `plan` |
 | `command` | Flags and orchestration | all |
@@ -74,9 +74,11 @@ are to be confirmed against those files when writing the plan.)
 
 ## Flags
 
-`--dry-run`, `--yes`, `--folder`, `--limit`, `--review <csv>`, following the conventions
-of `dj prune` and `dj rename`. Discogs token from `DISCOGS_TOKEN`; never stored in the
-repo or a config file.
+`--dry-run`, `--yes`, `--folder`, `--limit`, `--review <csv>`, `--cache <file>`, following
+the conventions of `dj prune` and `dj rename`. `--cache` is the lookup cache; when it is
+not given the cache is `enrich-cache.json` next to the `--xml` file, so a rerun from any
+directory reuses it. Discogs token from `DISCOGS_TOKEN`; never stored in the repo or a
+config file.
 
 ## Error handling
 
