@@ -720,10 +720,11 @@ func TestDryRunFallsBackToMusicBrainz(t *testing.T) {
 				t.Errorf("%s: the MusicBrainz row lacks %q: %q\n%s", when, want, mediumRow, out)
 			}
 		}
-		// Two tracks need work; only the one Discogs lacks goes to MusicBrainz,
-		// and the second run is served from the cache.
-		if discogsCalls != 2 || mbCalls != 1 {
-			t.Errorf("%s: %d Discogs and %d MusicBrainz requests, want 2 and 1", when, discogsCalls, mbCalls)
+		// Two tracks need work: the one Discogs has is answered by its first
+		// search, the other goes through every search and then to MusicBrainz.
+		// The second run is served from the cache.
+		if want := 1 + len(discogsSearchTypes); discogsCalls != want || mbCalls != 1 {
+			t.Errorf("%s: %d Discogs and %d MusicBrainz requests, want %d and 1", when, discogsCalls, mbCalls, want)
 		}
 	}
 }
@@ -762,10 +763,11 @@ func TestABusyMusicBrainzDoesNotStopTheRun(t *testing.T) {
 	if code != exitOK {
 		t.Errorf("exit %d, want %d: %s", code, exitOK, errOut)
 	}
-	// Both tracks that need work reach Discogs; MusicBrainz is given up on
-	// during the first and not asked for the second.
-	if discogsCalls != 2 || mbCalls != maxRetries+1 {
-		t.Errorf("%d Discogs and %d MusicBrainz requests; want 2 and %d", discogsCalls, mbCalls, maxRetries+1)
+	// Both tracks that need work reach Discogs, which makes every search for
+	// each; MusicBrainz is given up on during the first and not asked for the
+	// second.
+	if want := 2 * len(discogsSearchTypes); discogsCalls != want || mbCalls != maxRetries+1 {
+		t.Errorf("%d Discogs and %d MusicBrainz requests; want %d and %d", discogsCalls, mbCalls, want, maxRetries+1)
 	}
 	if strings.Contains(out, ReasonLookupFailed) {
 		t.Errorf("a busy fallback was reported as a failed lookup:\n%s", out)

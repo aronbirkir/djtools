@@ -36,6 +36,9 @@ type Candidate struct {
 	Styles []string // specific styles, for example "Deep House"
 	Label  string
 	Year   int // 0 when unknown
+	// Popularity is how many Discogs users own the release (community.have);
+	// 0 when unknown, as it always is for MusicBrainz.
+	Popularity int
 }
 
 // Source looks a track up. No match is a nil slice and a nil error.

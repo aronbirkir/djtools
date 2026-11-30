@@ -28,6 +28,10 @@ const liveSearchSample = `{"pagination":{},"results":[
 
 const testToken = "test-token"
 
+// fixtureQuery is a query searchFixture holds a usable match for, so a lookup
+// of it is answered by its first search and makes one request.
+var fixtureQuery = Query{Artist: "Test Artist", Title: "Test Track"}
+
 // recordSleeps replaces f's sleep with one that only notes the durations.
 func recordSleeps(f *fetcher) *[]time.Duration {
 	slept := new([]time.Duration)
@@ -87,13 +91,19 @@ func TestDiscogsParsesTheLiveSampleAndMatchesANumberedArtist(t *testing.T) {
 
 func TestDiscogsLookupSendsCredentialsAndQuery(t *testing.T) {
 	var gotReq *http.Request
+	var types []string
 	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
 		gotReq = r
-		w.Write([]byte(`{"results":[]}`))
+		types = append(types, r.URL.Query().Get(paramType))
+		w.Write([]byte(searchFixture))
 	})
-	q := Query{Artist: "Test Artist", Title: "Test Track"}
+	q := fixtureQuery
 	if _, err := d.Lookup(context.Background(), q); err != nil {
 		t.Fatal(err)
+	}
+	// Answered by the first search, which is the one for masters.
+	if want := discogsSearchTypes[:1]; !reflect.DeepEqual(types, want) || want[0] != typeMaster {
+		t.Fatalf("searched %v, want %v", types, want)
 	}
 	if got := gotReq.Header.Get("Authorization"); got != discogsAuthPrefix+testToken {
 		t.Errorf("Authorization = %q", got)
@@ -109,9 +119,6 @@ func TestDiscogsLookupSendsCredentialsAndQuery(t *testing.T) {
 	}
 	if got := gotReq.URL.Query().Get(paramTrack); got != q.Title {
 		t.Errorf("track param = %q", got)
-	}
-	if got := gotReq.URL.Query().Get(paramType); got != typeRelease {
-		t.Errorf("%s param = %q, want %q", paramType, got, typeRelease)
 	}
 	if got := gotReq.URL.Query().Get(paramPerPage); got != discogsPerPage {
 		t.Errorf("%s param = %q, want %q", paramPerPage, got, discogsPerPage)
@@ -139,7 +146,7 @@ func TestDiscogsRetriesAfterRateLimit(t *testing.T) {
 		}
 		w.Write([]byte(searchFixture))
 	})
-	got, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	got, err := d.Lookup(context.Background(), fixtureQuery)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %d candidates, err %v", len(got), err)
 	}
@@ -182,12 +189,12 @@ func TestDiscogsServerErrorIsAnError(t *testing.T) {
 
 func TestDiscogsPacesRequests(t *testing.T) {
 	d, slept := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"results":[]}`))
+		w.Write([]byte(searchFixture))
 	})
 	d.Interval = time.Second
 	d.Now = func() time.Time { return time.Unix(1000, 0) }
 	for i := 0; i < 2; i++ {
-		if _, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err != nil {
+		if _, err := d.Lookup(context.Background(), fixtureQuery); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -248,7 +255,7 @@ func TestDiscogsRetriesServiceUnavailableLikeRateLimit(t *testing.T) {
 		}
 		w.Write([]byte(searchFixture))
 	})
-	got, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	got, err := d.Lookup(context.Background(), fixtureQuery)
 	if err != nil || len(got) != 2 || calls != 2 {
 		t.Fatalf("got %d candidates after %d calls, err %v", len(got), calls, err)
 	}
@@ -259,14 +266,14 @@ func TestDiscogsRetriesServiceUnavailableLikeRateLimit(t *testing.T) {
 
 func TestDiscogsPaceSleepsOnlyTheRestOfTheInterval(t *testing.T) {
 	d, slept := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"results":[]}`))
+		w.Write([]byte(searchFixture))
 	})
 	const interval, elapsed = time.Second, 400 * time.Millisecond
 	now := time.Unix(1000, 0)
 	d.Interval = interval
 	d.Now = func() time.Time { return now }
 	for i := 0; i < 2; i++ {
-		if _, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err != nil {
+		if _, err := d.Lookup(context.Background(), fixtureQuery); err != nil {
 			t.Fatal(err)
 		}
 		now = now.Add(elapsed)
@@ -389,16 +396,16 @@ func TestDiscogsStopsWhenThePacingWaitIsCancelled(t *testing.T) {
 	calls := 0
 	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		w.Write([]byte(`{"results":[]}`))
+		w.Write([]byte(searchFixture))
 	})
 	d.Interval = time.Second
 	d.Now = func() time.Time { return time.Unix(1000, 0) }
-	if _, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"}); err != nil {
+	if _, err := d.Lookup(context.Background(), fixtureQuery); err != nil {
 		t.Fatal(err)
 	}
 	errWait := errors.New("cancelled during the wait")
 	d.Sleep = func(context.Context, time.Duration) error { return errWait }
-	_, err := d.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	_, err := d.Lookup(context.Background(), fixtureQuery)
 	if !errors.Is(err, errWait) || calls != 1 {
 		t.Errorf("err = %v after %d calls; want the wait's error and no second request", err, calls)
 	}
@@ -458,5 +465,178 @@ func TestDiscogsErrorCarriesTheResponseBody(t *testing.T) {
 	}
 	if len(msg) > maxErrBody+100 {
 		t.Errorf("the error is %d bytes; the body excerpt should stop near %d", len(msg), maxErrBody)
+	}
+}
+
+// The first five of 88 results of a live search of 2026-11-30 with type=master,
+// artist "Boney M", track "Daddy Cool", trimmed to the keys that are read. The
+// original is the Hansa single of 1976; the release search had answered with a
+// US pressing on Atlantic.
+const boneyMMasters = `{"pagination":{},"results":[
+ {"type":"master","title":"Boney M. - Daddy Cool Part 2","label":["Not On Label (Boney M.)"],"genre":["Electronic"],"style":["House","Disco"],"community":{"want":3,"have":54}},
+ {"type":"master","title":"Boney M* - Daddy Cool 2001","year":"2001","label":["BMG"],"genre":["Electronic"],"style":["Disco"],"community":{"want":9,"have":87}},
+ {"type":"master","title":"Boney M* - Daddy Cool / Ma Baker","year":"1979","label":["Atlantic","Atlantic Disco Oldies"],"genre":["Electronic"],"style":["Funk","Disco"],"community":{"want":11,"have":130}},
+ {"type":"master","title":"Boney M. - Special Edition EP","year":"2003","label":["Classic Pictures Entertainment"],"genre":["Electronic"],"style":["Funk","Disco"],"community":{"want":2,"have":17}},
+ {"type":"master","title":"Boney M. - Daddy Cool / No Women No Cry","year":"1976","label":["Hansa International","Hansa"],"genre":["Electronic"],"style":["Disco"],"community":{"want":700,"have":14926}}
+]}`
+
+// All five results of the same day's type=master search for artist "First
+// Choice", track "Dr.Love". The track is from the album Delusions, on Gold Mind
+// in 1977; the release search had answered with an Argentine pressing.
+const firstChoiceMasters = `{"pagination":{},"results":[
+ {"type":"master","title":"First Choice - Let No Man Put Asunder / Love Thang / Dr. Love","label":["Salsoul Classics"],"genre":["Funk / Soul"],"style":["Disco"],"community":{"want":40,"have":139}},
+ {"type":"master","title":"First Choice - Dr Love / Let No Man Put Asunder","year":"2006","label":["Velocity Recordings"],"genre":["Funk / Soul"],"style":["Disco"],"community":{"want":20,"have":68}},
+ {"type":"master","title":"First Choice - Delusions","year":"1977","label":["Gold Mind Records"],"genre":["Funk / Soul"],"style":["Soul","Disco"],"community":{"want":900,"have":2132}},
+ {"type":"master","title":"First Choice - Greatest Hits","year":"1992","label":["Salsoul Records"],"genre":["Funk / Soul"],"style":["Soul","Funk","Disco"],"community":{"want":60,"have":216}},
+ {"type":"master","title":"First Choice / Ripple - Dr. Love / The Beat Goes On","year":"1997","label":["Salsoul Records"],"genre":["Funk / Soul"],"style":["Disco","Funk"],"community":{"want":50,"have":187}}
+]}`
+
+const noResults = `{"results":[]}`
+
+// typedDiscogs serves a body for each search type and records, in order, the
+// type and page size of every request.
+func typedDiscogs(t *testing.T, bodies map[string]string) (d *Discogs, types, pages *[]string) {
+	t.Helper()
+	types, pages = new([]string), new([]string)
+	d, _ = newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		typ := r.URL.Query().Get(paramType)
+		*types = append(*types, typ)
+		*pages = append(*pages, r.URL.Query().Get(paramPerPage))
+		body, ok := bodies[typ]
+		if !ok {
+			body = noResults
+		}
+		w.Write([]byte(body))
+	})
+	return d, types, pages
+}
+
+// The two tracks whose labels the first real dry run got wrong.
+func TestDiscogsPicksTheOriginalAmongTheLiveMasters(t *testing.T) {
+	for _, tc := range []struct {
+		q       Query
+		masters string
+		label   string
+		year    int
+	}{
+		{Query{Artist: "Boney M", Title: "Daddy Cool"}, boneyMMasters, "Hansa International", 1976},
+		{Query{Artist: "First Choice", Title: "Dr.Love"}, firstChoiceMasters, "Gold Mind Records", 1977},
+	} {
+		d, types, _ := typedDiscogs(t, map[string]string{typeMaster: tc.masters})
+		cands, err := d.Lookup(context.Background(), tc.q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, ok := Rank(tc.q, cands)
+		if !ok || m.Band != BandStrong || m.Candidate.Label != tc.label || m.Candidate.Year != tc.year {
+			t.Errorf("%s: picked %q, %d (%s, found %v); want %q, %d",
+				tc.q.Artist, m.Candidate.Label, m.Candidate.Year, m.Band, ok, tc.label, tc.year)
+		}
+		// A usable answer from the masters is the only request.
+		if want := []string{typeMaster}; !reflect.DeepEqual(*types, want) {
+			t.Errorf("%s: searched %v, want %v", tc.q.Artist, *types, want)
+		}
+	}
+}
+
+func TestDiscogsReadsHowManyOwnARelease(t *testing.T) {
+	cands, err := parseDiscogs([]byte(boneyMMasters))
+	if err != nil || len(cands) != 5 {
+		t.Fatalf("%d candidates, err %v", len(cands), err)
+	}
+	var got []int
+	for _, c := range cands {
+		got = append(got, c.Popularity)
+	}
+	if want := []int{54, 87, 130, 17, 14926}; !reflect.DeepEqual(got, want) {
+		t.Errorf("popularity = %v, want community.have of each: %v", got, want)
+	}
+	// A result without the count is unknown, not an error.
+	plain, err := parseDiscogs([]byte(searchFixture))
+	if err != nil || len(plain) == 0 || plain[0].Popularity != 0 {
+		t.Errorf("without community.have: %+v, err %v; want popularity 0", plain, err)
+	}
+}
+
+// Discogs's placeholder for a self-release is not a label, however many own it.
+func TestDiscogsNeverTakesNotOnLabelForALabel(t *testing.T) {
+	if !strings.Contains(boneyMMasters, notOnLabel) {
+		t.Fatalf("test is broken: the fixture has no %q entry", notOnLabel)
+	}
+	// The same entry, now the one everybody owns.
+	popular := strings.Replace(boneyMMasters, `"have":54}`, `"have":99999}`, 1)
+	if popular == boneyMMasters {
+		t.Fatal("test is broken: the fixture's first entry was not changed")
+	}
+	for name, body := range map[string]string{"as it came": boneyMMasters, "most popular": popular} {
+		cands, err := parseDiscogs([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cands {
+			if strings.Contains(c.Label, notOnLabel) {
+				t.Errorf("%s: candidate label %q", name, c.Label)
+			}
+		}
+		m, ok := Rank(Query{Artist: "Boney M", Title: "Daddy Cool"}, cands)
+		if !ok || strings.Contains(m.Candidate.Label, notOnLabel) {
+			t.Errorf("%s: picked label %q (found %v)", name, m.Candidate.Label, ok)
+		}
+	}
+}
+
+func TestDiscogsSearchesReleasesWhenTheMastersHaveNothingUsable(t *testing.T) {
+	q := fixtureQuery
+	other := `{"results":[{"title":"Somebody Else - Other Release","year":"1999","label":["Other Label"]}]}`
+	for name, masters := range map[string]string{"no masters": noResults, "only another artist's": other} {
+		d, types, pages := typedDiscogs(t, map[string]string{typeMaster: masters, typeRelease: searchFixture})
+		cands, err := d.Lookup(context.Background(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(*types, discogsSearchTypes) || !reflect.DeepEqual(discogsSearchTypes, []string{typeMaster, typeRelease}) {
+			t.Errorf("%s: searched %v, want %v then %v", name, *types, typeMaster, typeRelease)
+		}
+		for _, page := range *pages {
+			if page != discogsPerPage {
+				t.Errorf("%s: %s = %q, want %q for every search", name, paramPerPage, page, discogsPerPage)
+			}
+		}
+		// The usable set is returned alone.
+		if len(cands) != 2 || cands[0].Artist != q.Artist || cands[1].Artist != q.Artist || !usable(q, cands) {
+			t.Errorf("%s: candidates %+v; want the two releases and nothing of the masters", name, cands)
+		}
+	}
+}
+
+// With nothing usable in either search the candidates of both come back, so
+// the skip line can still say how weak the best was.
+func TestDiscogsReturnsBothSetsWhenNeitherIsUsable(t *testing.T) {
+	q := fixtureQuery
+	body := func(label string) string {
+		return `{"results":[{"title":"Somebody Else - Other Release","label":["` + label + `"]}]}`
+	}
+	d, types, _ := typedDiscogs(t, map[string]string{typeMaster: body("From Masters"), typeRelease: body("From Releases")})
+	cands, err := d.Lookup(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 2 || cands[0].Label != "From Masters" || cands[1].Label != "From Releases" {
+		t.Errorf("candidates = %+v; want the master's and then the release's", cands)
+	}
+	if !reflect.DeepEqual(*types, discogsSearchTypes) {
+		t.Errorf("searched %v, want %v", *types, discogsSearchTypes)
+	}
+	if usable(q, cands) {
+		t.Error("test is broken: the candidates are usable")
+	}
+}
+
+func TestDiscogsPageSizeIsLargerThanAHandful(t *testing.T) {
+	// The first real run asked for five results; the original "Daddy Cool" was
+	// the fifth of 88 masters.
+	const firstRunPage = 5
+	if n, err := strconv.Atoi(discogsPerPage); err != nil || n != discogsPageSize || n <= firstRunPage {
+		t.Errorf("%s = %q (page size %d); want the page size, above %d", paramPerPage, discogsPerPage, discogsPageSize, firstRunPage)
 	}
 }

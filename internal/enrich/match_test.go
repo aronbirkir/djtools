@@ -215,3 +215,80 @@ func TestTitleSimilarityKeepsConnectiveWords(t *testing.T) {
 		t.Errorf("score = %v, want %v: the title lost a word", got, want)
 	}
 }
+
+// pick is the label of the candidate Rank chooses among cands, which all have
+// the query's artist and so the same score.
+func pick(t *testing.T, cands ...Candidate) string {
+	t.Helper()
+	q := Query{Artist: "A B", Title: "T"}
+	for i := range cands {
+		cands[i].Artist = q.Artist
+	}
+	m, ok := Rank(q, cands)
+	if !ok {
+		t.Fatal("no match")
+	}
+	return m.Candidate.Label
+}
+
+func TestRankTieBreakWeighsPopularity(t *testing.T) {
+	const most = 1000
+	atShare := int(popularityShare * most)
+	if atShare < 2 || float64(atShare) != popularityShare*most {
+		t.Fatalf("test is broken: %v of %d is not a whole number above 1", popularityShare, most)
+	}
+	tests := []struct {
+		name  string
+		cands []Candidate
+		want  string
+	}{
+		{"an obscure earlier pressing loses to the popular original", []Candidate{
+			{Label: "obscure", Year: 1970, Popularity: atShare - 1},
+			{Label: "original", Year: 1976, Popularity: most},
+			{Label: "reissue", Year: 1979, Popularity: atShare - 1}}, "original"},
+		{"among the popular enough, the earliest year wins", []Candidate{
+			{Label: "popular reissue", Year: 2000, Popularity: most},
+			{Label: "original", Year: 1990, Popularity: atShare}}, "original"},
+		{"exactly the share is enough", []Candidate{
+			{Label: "later", Year: 2000, Popularity: most},
+			{Label: "at the share", Year: 1999, Popularity: atShare}}, "at the share"},
+		{"an unknown year loses to a known one", []Candidate{
+			{Label: "undated", Popularity: most},
+			{Label: "dated", Year: 1985, Popularity: atShare}}, "dated"},
+		{"the same year goes to the more popular", []Candidate{
+			{Label: "less", Year: 1985, Popularity: atShare},
+			{Label: "more", Year: 1985, Popularity: most}}, "more"},
+		{"all undated goes to the more popular", []Candidate{
+			{Label: "less", Popularity: atShare},
+			{Label: "more", Popularity: most}}, "more"},
+		{"all equal goes to source order", []Candidate{
+			{Label: "first", Year: 1985, Popularity: most},
+			{Label: "second", Year: 1985, Popularity: most}}, "first"},
+		{"an unknown popularity beside known ones is not popular enough", []Candidate{
+			{Label: "unknown", Year: 1960},
+			{Label: "known", Year: 1976, Popularity: most}}, "known"},
+		{"with no popularity at all the earliest year wins, as before", []Candidate{
+			{Label: "later", Year: 2019}, {Label: "earliest", Year: 2010}, {Label: "undated"}}, "earliest"},
+		{"with no popularity and no years, source order", []Candidate{
+			{Label: "first"}, {Label: "second"}}, "first"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pick(t, tc.cands...); got != tc.want {
+				t.Errorf("picked %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Popularity only settles ties: a better score still wins.
+func TestRankPrefersBetterScoreOverPopularity(t *testing.T) {
+	q := Query{Artist: "Daft Punk", Title: "T"}
+	m, _ := Rank(q, []Candidate{
+		{Artist: "Daft Punk Tribute", Label: "popular", Year: 1990, Popularity: 100000},
+		{Artist: "Daft Punk", Label: "right", Year: 2000, Popularity: 1},
+	})
+	if m.Candidate.Label != "right" {
+		t.Errorf("picked %q, want the better score", m.Candidate.Label)
+	}
+}

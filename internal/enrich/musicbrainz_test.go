@@ -537,8 +537,10 @@ func TestQueriesCarryNoControlCharacters(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(sent) != 3 {
-		t.Fatalf("saw %d query values, want 3", len(sent))
+	// One query from MusicBrainz; an artist and a track for each search Discogs
+	// makes when it finds nothing.
+	if want := 1 + 2*len(discogsSearchTypes); len(sent) != want {
+		t.Fatalf("saw %d query values, want %d", len(sent), want)
 	}
 	for _, text := range sent {
 		if strings.IndexFunc(text, unicode.IsControl) >= 0 {

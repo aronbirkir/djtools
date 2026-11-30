@@ -40,26 +40,59 @@ type Match struct {
 	Band      Band
 }
 
+// popularityShare is the share of the most popular tied candidate's
+// Popularity a candidate needs to stay in the running (see Rank).
+const popularityShare = 0.10
+
 // Rank picks the best candidate. The score is the artist similarity (see
 // artistSimilarity), times the title similarity when the candidate carries a
-// track title. Equal scores are
-// broken in favour of the earliest known year, which is the original release
-// rather than a reissue; after that, source order wins.
+// track title.
+//
+// Candidates sharing the best score are told apart like this. When any of them
+// has a Popularity, only those with at least popularityShare of the largest
+// stay in: the release everybody owns is the one meant, and an obscure
+// pressing must not win on its year. Among those left the earliest known year
+// wins, which is the original rather than a reissue; then the higher
+// Popularity; then source order. With no Popularity anywhere (MusicBrainz has
+// none) that is the earliest known year, then source order.
 func Rank(q Query, cands []Candidate) (Match, bool) {
-	var best Match
-	found := false
+	var tied []Candidate
+	best := 0.0
 	for _, c := range cands {
-		m := Match{Candidate: c, Score: score(q, c)}
-		if !found || m.Score > best.Score ||
-			(m.Score == best.Score && earlier(c.Year, best.Candidate.Year)) {
-			best, found = m, true
+		s := score(q, c)
+		if len(tied) > 0 && s < best {
+			continue
 		}
+		if s > best {
+			tied = tied[:0]
+		}
+		best, tied = s, append(tied, c)
 	}
-	if !found {
+	if len(tied) == 0 {
 		return Match{}, false
 	}
-	best.Band = bandFor(best.Score)
-	return best, true
+	return Match{Candidate: pickTied(tied), Score: best, Band: bandFor(best)}, true
+}
+
+// pickTied chooses among candidates with the same score (see Rank). tied is
+// not empty.
+func pickTied(tied []Candidate) Candidate {
+	most := 0
+	for _, c := range tied {
+		most = max(most, c.Popularity)
+	}
+	floor := popularityShare * float64(most)
+	var pick Candidate
+	found := false
+	for _, c := range tied {
+		if float64(c.Popularity) < floor {
+			continue
+		}
+		if !found || earlier(c.Year, pick.Year) || (c.Year == pick.Year && c.Popularity > pick.Popularity) {
+			pick, found = c, true
+		}
+	}
+	return pick
 }
 
 // bandFor maps a score to its band; a score exactly on a threshold counts as
