@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -192,7 +193,11 @@ func TestBuildRecordsWhichSourceOfAFallbackMatched(t *testing.T) {
 	second = fbSource(SourceMusicBrainz, nil)
 	p = buildOne(t, Fields{}, &Fallback{Sources: []Source{first, second}})
 	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonWeakMatch) {
-		t.Errorf("entries %+v, skipped %v; want a %q skip", p.Entries, p.Skipped, ReasonWeakMatch)
+		t.Fatalf("entries %+v, skipped %v; want a %q skip", p.Entries, p.Skipped, ReasonWeakMatch)
+	}
+	// Candidates are pooled, so the artist alone does not say whose it was.
+	if reason := p.Skipped[0].Reason; !strings.Contains(reason, SourceDiscogs) {
+		t.Errorf("reason = %q; want it to name the candidate's source, %s", reason, SourceDiscogs)
 	}
 }
 

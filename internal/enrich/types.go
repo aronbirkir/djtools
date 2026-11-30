@@ -8,8 +8,9 @@ import (
 )
 
 // UserAgent identifies this tool to the services it calls; both Discogs and
-// MusicBrainz require one.
-const UserAgent = "djtools/0.1 +https://github.com/aronbirkir/djtools"
+// MusicBrainz require one. The form is the one MusicBrainz documents:
+// name/version ( contact-url ).
+const UserAgent = "djtools/0.1 ( https://github.com/aronbirkir/djtools )"
 
 // Source names, used in candidates, cache keys and reports.
 const (

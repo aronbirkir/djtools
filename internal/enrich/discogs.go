@@ -55,13 +55,14 @@ func (d *Discogs) CacheVersion() int { return discogsCacheVersion }
 // Lookup searches for q. With no artist or no title there is nothing to search
 // for: that is a no-match, and no request is made.
 func (d *Discogs) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
-	if strings.TrimSpace(q.Artist) == "" || strings.TrimSpace(q.Title) == "" {
+	artist, title := queryText(q.Artist), queryText(q.Title)
+	if strings.TrimSpace(artist) == "" || strings.TrimSpace(title) == "" {
 		return nil, nil
 	}
 	v := url.Values{
 		paramType:    {typeRelease},
-		paramArtist:  {q.Artist},
-		paramTrack:   {q.Title},
+		paramArtist:  {artist},
+		paramTrack:   {title},
 		paramPerPage: {discogsPerPage},
 	}
 	body, err := d.get(ctx, d.BaseURL+searchPath+"?"+v.Encode(),

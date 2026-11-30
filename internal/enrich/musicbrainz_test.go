@@ -6,18 +6,21 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 // recordingFixture is the response shape the MusicBrainz documentation
 // describes; it has not been compared with a live response.
 const recordingFixture = `{"recordings":[
  {"title":"Test Track","artist-credit":[{"name":"Test Artist","joinphrase":" feat. "},{"name":"Guest","joinphrase":""}],
-  "first-release-date":"2015-03-02","genres":[{"name":"tech house","count":1},{"name":"deep house","count":4}]},
+  "first-release-date":"2015-03-02","genres":[{"name":"tech house","count":2},{"name":"deep house","count":4}]},
  {"title":"Test Track (Live)","artist-credit":[{"name":"Test Artist","joinphrase":""}],"first-release-date":""}
 ]}`
 
@@ -224,7 +227,7 @@ func TestMusicBrainzSkipsLookupsWithoutArtistOrTitle(t *testing.T) {
 	}
 }
 
-func TestMusicBrainzReadsOnlyAPlausibleYear(t *testing.T) {
+func TestMusicBrainzReadsTheYearADateStartsWith(t *testing.T) {
 	for date, want := range map[string]int{"2015-03-02": 2015, "1999": 1999, "": 0, "199": 0, "abcd-01": 0, "0000": 0} {
 		body := fmt.Sprintf(`{"recordings":[{"title":"T","artist-credit":[{"name":"A"}],"first-release-date":%q}]}`, date)
 		m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) })
@@ -337,5 +340,253 @@ func TestMusicBrainzHonoursRetryAfterUpToTheCap(t *testing.T) {
 	want := []time.Duration{asked, maxRetryAfter, mbRetryWait * mbRetryFactor * mbRetryFactor}
 	if !reflect.DeepEqual(*slept, want) {
 		t.Errorf("slept %v, want %v", *slept, want)
+	}
+}
+
+// mbVotes serves one recording matching testQuery whose votes (the JSON after
+// "genres": or "tags":) are as given, and returns the source.
+func mbVotes(t *testing.T, votes string) *MusicBrainz {
+	t.Helper()
+	body := fmt.Sprintf(`{"recordings":[{"title":%q,"artist-credit":[{"name":%q}],%s}]}`, testTitle, testArtist, votes)
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) })
+	return m
+}
+
+// A broad genre must not replace a generic one just because MusicBrainz lists
+// it beside the styles, and with more votes.
+func TestMusicBrainzBroadGenreDoesNotStandInForAStyle(t *testing.T) {
+	generic := Fields{Genre: GenericGenres[0], Label: "L", Year: "2000"}
+	p := buildOne(t, generic, mbVotes(t, `"genres":[{"name":"electronic","count":5},{"name":"deep house","count":3}]`))
+	if len(p.Entries) != 1 || p.Entries[0].New.Genre != "Deep House" {
+		t.Errorf("entries %+v, skipped %v; want the style Deep House proposed, not the broad genre", p.Entries, p.Skipped)
+	}
+}
+
+func TestMusicBrainzOnlyABroadGenreProposesNothingForAGenericGenre(t *testing.T) {
+	generic := Fields{Genre: GenericGenres[0], Label: "L", Year: "2000"}
+	p := buildOne(t, generic, mbVotes(t, `"genres":[{"name":"electronic","count":5}]`))
+	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonNothingToAdd) {
+		t.Errorf("entries %+v, skipped %v; a generic genre must not be replaced by a broad one", p.Entries, p.Skipped)
+	}
+}
+
+func TestMusicBrainzDropsStylesWithASingleVote(t *testing.T) {
+	m := mbVotes(t, `"genres":[{"name":"deep house","count":1},{"name":"tech house"}]`)
+	got, err := m.Lookup(context.Background(), testQuery)
+	// The entry with no count at all is kept: there is nothing to judge it by.
+	if want := []string{"Tech House"}; err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Styles, want) {
+		t.Errorf("got %+v, %v; want only the styles %v", got, err, want)
+	}
+	if mbMinVotes != 2 {
+		t.Errorf("mbMinVotes = %d; the fixture above takes a single vote to be too few and two to be enough", mbMinVotes)
+	}
+
+	// The same at the boundary, for genres and for tags, broad names included.
+	var broad string
+	for name := range mbBroadGenres {
+		broad = name
+		break
+	}
+	for _, field := range []string{"genres", "tags"} {
+		votes := fmt.Sprintf(`%q:[{"name":"minimal","count":%d},{"name":"deep house","count":%d},{"name":%q,"count":%d},{"name":%q,"count":%d}]`,
+			field, mbMinVotes-1, mbMinVotes, broad, mbMinVotes-1, broad+" ", mbMinVotes)
+		got, err := mbVotes(t, votes).Lookup(context.Background(), testQuery)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("%s: got %+v, %v", field, got, err)
+		}
+		if want := []string{"Deep House"}; !reflect.DeepEqual(got[0].Styles, want) {
+			t.Errorf("%s: styles %v, want %v", field, got[0].Styles, want)
+		}
+		if want := []string{titleWords(broad)}; !reflect.DeepEqual(got[0].Genres, want) {
+			t.Errorf("%s: genres %v, want %v", field, got[0].Genres, want)
+		}
+	}
+}
+
+// Every broad name is kept out of the styles, however it is capitalised, and
+// what is left keeps its order: most votes first.
+func TestMusicBrainzSortsBroadGenresFromStyles(t *testing.T) {
+	if !mbBroadGenres["electronic"] {
+		t.Fatal("the fixtures in this file take electronic to be a broad genre")
+	}
+	if mbBroadGenres["house"] || mbBroadGenres["deep house"] {
+		t.Error("house and deep house are styles, not broad genres")
+	}
+	for broad := range mbBroadGenres {
+		if broad != strings.ToLower(broad) {
+			t.Errorf("%q: names in mbBroadGenres are compared lower-cased and must be lower case", broad)
+		}
+		votes := fmt.Sprintf(`"genres":[{"name":"tech house","count":3},{"name":%q,"count":9},{"name":"deep house","count":5}]`, strings.ToUpper(broad))
+		got, err := mbVotes(t, votes).Lookup(context.Background(), testQuery)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("%s: got %+v, %v", broad, got, err)
+		}
+		if want := []string{"Deep House", "Tech House"}; !reflect.DeepEqual(got[0].Styles, want) {
+			t.Errorf("%s: styles %v, want %v", broad, got[0].Styles, want)
+		}
+		if len(got[0].Genres) != 1 || !strings.EqualFold(got[0].Genres[0], broad) {
+			t.Errorf("%s: genres %v, want it alone", broad, got[0].Genres)
+		}
+	}
+}
+
+// An empty genre may still take the broad one, as with Discogs.
+func TestMusicBrainzBroadGenreFillsAnEmptyGenre(t *testing.T) {
+	p := buildOne(t, Fields{Label: "L", Year: "2000"}, mbVotes(t, `"genres":[{"name":"electronic","count":5}]`))
+	if len(p.Entries) != 1 || p.Entries[0].New.Genre != "Electronic" {
+		t.Errorf("entries %+v, skipped %v; want the broad genre for an empty one", p.Entries, p.Skipped)
+	}
+}
+
+// Search results may carry tags instead of genres (unverified either way).
+func TestMusicBrainzReadsTagsWhenThereAreNoGenres(t *testing.T) {
+	for name, votes := range map[string]string{
+		"no genres":    `"tags":[{"name":"deep house","count":3}]`,
+		"empty genres": `"genres":[],"tags":[{"name":"deep house","count":3}]`,
+	} {
+		got, err := mbVotes(t, votes).Lookup(context.Background(), testQuery)
+		if want := []string{"Deep House"}; err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Styles, want) {
+			t.Errorf("%s: got %+v, %v; want the styles %v", name, got, err, want)
+		}
+	}
+	// Genres, when there are any, are what is read.
+	got, err := mbVotes(t, `"genres":[{"name":"techno","count":2}],"tags":[{"name":"deep house","count":3}]`).Lookup(context.Background(), testQuery)
+	if want := []string{"Techno"}; err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Styles, want) {
+		t.Errorf("genres and tags: got %+v, %v; want the styles %v", got, err, want)
+	}
+	// A broad tag is no more a style than a broad genre is.
+	generic := Fields{Genre: GenericGenres[0], Label: "L", Year: "2000"}
+	p := buildOne(t, generic, mbVotes(t, `"tags":[{"name":"electronic","count":5}]`))
+	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonNothingToAdd) {
+		t.Errorf("entries %+v, skipped %v; a generic genre must not be replaced by a broad tag", p.Entries, p.Skipped)
+	}
+}
+
+// Control characters in a tag must not reach either service's query.
+func TestQueriesCarryNoControlCharacters(t *testing.T) {
+	q := Query{Artist: "Test\x00Artist\x07", Title: "Test\tTrack\nTwo\r"}
+	var sent []string
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		sent = append(sent, r.URL.Query().Get(mbParamQuery))
+		w.Write([]byte(noRecordings))
+	})
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		sent = append(sent, r.URL.Query().Get(paramArtist), r.URL.Query().Get(paramTrack))
+		w.Write([]byte(`{"results":[]}`))
+	})
+	for _, src := range []Source{m, d} {
+		if _, err := src.Lookup(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 3 {
+		t.Fatalf("saw %d query values, want 3", len(sent))
+	}
+	for _, text := range sent {
+		if strings.IndexFunc(text, unicode.IsControl) >= 0 {
+			t.Errorf("sent %q, which carries a control character", text)
+		}
+		// Each is replaced by a space, so the words stay apart.
+		if strings.Contains(text, "TestArtist") || strings.Contains(text, "TestTrack") || strings.Contains(text, "TrackTwo") {
+			t.Errorf("sent %q; a control character was deleted, joining two words", text)
+		}
+	}
+}
+
+// Ordinary text is sent as it is; only its length is capped, in runes.
+func TestQueryTextIsCappedAndLeavesOrdinaryTextAlone(t *testing.T) {
+	for _, text := range []string{testArtist, testTitle, "Björk", "Track (Original Mix)", "A feat. B", "  padded  ", "!!!", ""} {
+		if got := queryText(text); got != text {
+			t.Errorf("queryText(%q) = %q; ordinary text must pass unchanged", text, got)
+		}
+	}
+	long := strings.Repeat("é", maxQueryRunes+5)
+	want := strings.Repeat("é", maxQueryRunes)
+	if got := queryText(long); got != want {
+		t.Errorf("queryText cut %d runes to %d, want %d", maxQueryRunes+5, len([]rune(got)), maxQueryRunes)
+	}
+
+	q := Query{Artist: long, Title: strings.Repeat("t", maxQueryRunes+1)}
+	var sent url.Values
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		sent = r.URL.Query()
+		w.Write([]byte(`{"results":[]}`))
+	})
+	if _, err := d.Lookup(context.Background(), q); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Get(paramArtist) != want || len(sent.Get(paramTrack)) != maxQueryRunes {
+		t.Errorf("Discogs was sent an artist of %d runes and a title of %d; want %d each",
+			len([]rune(sent.Get(paramArtist))), len(sent.Get(paramTrack)), maxQueryRunes)
+	}
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		sent = r.URL.Query()
+		w.Write([]byte(noRecordings))
+	})
+	if _, err := m.Lookup(context.Background(), q); err != nil {
+		t.Fatal(err)
+	}
+	if got, cut := sent.Get(mbParamQuery), luceneQuery(Query{Artist: queryText(q.Artist), Title: queryText(q.Title)}); got != cut || strings.Contains(got, long) {
+		t.Errorf("MusicBrainz was sent a query of %d bytes; want the capped one of %d", len(got), len(cut))
+	}
+	// The cache key is made from the query as given.
+	if cacheKey(m, q) == cacheKey(m, Query{Artist: queryText(q.Artist), Title: queryText(q.Title)}) {
+		t.Error("the cache key was made from the capped text")
+	}
+}
+
+// A tag of nothing but control characters is nothing to search for.
+func TestNoRequestForAQueryOfOnlyControlCharacters(t *testing.T) {
+	calls := 0
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) { calls++ })
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) { calls++ })
+	for _, src := range []Source{m, d} {
+		for _, q := range []Query{{Artist: "\x00\t", Title: testTitle}, {Artist: testArtist, Title: "\n\x00"}} {
+			if got, err := src.Lookup(context.Background(), q); got != nil || err != nil {
+				t.Errorf("%s, %q: got %v, %v; want a no-match", src.Name(), q, got, err)
+			}
+		}
+	}
+	if calls != 0 {
+		t.Errorf("sent %d requests for queries with nothing to search for", calls)
+	}
+}
+
+// The clock is injected, so the upper bound is tested without the real one.
+func TestMusicBrainzYearMustBeInRange(t *testing.T) {
+	now := time.Date(2020, time.June, 1, 0, 0, 0, 0, time.UTC)
+	latest := now.Year() + mbYearsAhead
+	for year, want := range map[int]int{
+		mbMinYear - 1: 0,
+		mbMinYear:     mbMinYear,
+		now.Year():    now.Year(),
+		latest:        latest,
+		latest + 1:    0,
+	} {
+		body := fmt.Sprintf(`{"recordings":[{"title":"T","artist-credit":[{"name":"A"}],"first-release-date":"%d-01-01"}]}`, year)
+		m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) })
+		m.Now = func() time.Time { return now }
+		got, err := m.Lookup(context.Background(), testQuery)
+		if err != nil || len(got) != 1 || got[0].Year != want {
+			t.Errorf("year %d: got %+v, %v; want year %d", year, got, err, want)
+		}
+	}
+}
+
+func TestMusicBrainzYearNeedsFourDigits(t *testing.T) {
+	for _, date := range []string{"-123", "+201", "0999", "-2015", "20155", "2 15", "２０１５"} {
+		body := fmt.Sprintf(`{"recordings":[{"title":"T","artist-credit":[{"name":"A"}],"first-release-date":%q}]}`, date)
+		m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) })
+		got, err := m.Lookup(context.Background(), testQuery)
+		if err != nil || len(got) != 1 || got[0].Year != 0 {
+			t.Errorf("date %q: got %+v, %v; want no year", date, got, err)
+		}
+	}
+}
+
+// MusicBrainz documents the form "name/version ( contact )".
+func TestUserAgentHasTheFormMusicBrainzAsksFor(t *testing.T) {
+	if !regexp.MustCompile(`^[^\s/]+/[^\s/]+ \( https://\S+ \)$`).MatchString(UserAgent) {
+		t.Errorf("UserAgent = %q; want name/version ( contact-url )", UserAgent)
 	}
 }

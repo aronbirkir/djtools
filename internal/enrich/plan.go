@@ -17,7 +17,7 @@ const (
 	ReasonUnreadable   = "cannot read tags"
 	ReasonNoQuery      = "no artist or title to search for"
 	ReasonNoResults    = "the source found nothing"
-	ReasonWeakMatch    = "best match too weak" // detail: the score and the candidate's artist
+	ReasonWeakMatch    = "best match too weak" // detail: the score, then the candidate's artist and source
 	ReasonNothingToAdd = "the match has nothing to add"
 	ReasonLookupFailed = "lookup failed"
 )
@@ -121,7 +121,7 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 		}
 		if m.Band == BandWeak {
 			p.Skipped = append(p.Skipped, Skip{t.Path,
-				fmt.Sprintf("%s: %.2f (%s)", ReasonWeakMatch, m.Score, m.Candidate.Artist)})
+				fmt.Sprintf("%s: %.2f (%s)", ReasonWeakMatch, m.Score, whose(m.Candidate))})
 			continue
 		}
 		add := propose(cur, m.Candidate)
@@ -136,6 +136,16 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 		})
 	}
 	return p, nil
+}
+
+// whose names a candidate for a skip line: its artist and, when it has one,
+// the source it came from. A Fallback pools the candidates of several sources,
+// so the artist alone does not say whose answer was the best.
+func whose(c Candidate) string {
+	if c.Source == "" {
+		return c.Artist
+	}
+	return c.Artist + ", " + c.Source
 }
 
 func (p *Plan) sort() {

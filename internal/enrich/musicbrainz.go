@@ -69,7 +69,7 @@ func (m *MusicBrainz) CacheVersion() int { return mbCacheVersion }
 // Lookup searches for q. With no artist or no title there is nothing to search
 // for: that is a no-match, and no request is made.
 func (m *MusicBrainz) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
-	if strings.TrimSpace(q.Artist) == "" || strings.TrimSpace(q.Title) == "" {
+	if strings.TrimSpace(queryText(q.Artist)) == "" || strings.TrimSpace(queryText(q.Title)) == "" {
 		return nil, nil
 	}
 	v := url.Values{
@@ -81,13 +81,14 @@ func (m *MusicBrainz) Lookup(ctx context.Context, q Query) ([]Candidate, error) 
 	if err != nil {
 		return nil, fmt.Errorf("musicbrainz: %w", err)
 	}
-	return parseMusicBrainz(body)
+	return parseMusicBrainz(body, m.Now().Year()+mbYearsAhead)
 }
 
 // luceneQuery asks for recordings with this title by this artist, each as a
-// quoted phrase.
+// quoted phrase, after queryText has tidied them.
 func luceneQuery(q Query) string {
-	return fmt.Sprintf(`%s:"%s" AND %s:"%s"`, mbFieldRecording, lucene(q.Title), mbFieldArtist, lucene(q.Artist))
+	return fmt.Sprintf(`%s:"%s" AND %s:"%s"`,
+		mbFieldRecording, lucene(queryText(q.Title)), mbFieldArtist, lucene(queryText(q.Artist)))
 }
 
 // lucene escapes s for use in a query, so that nothing in a tag can close the
@@ -103,29 +104,79 @@ func lucene(s string) string {
 	return b.String()
 }
 
+// mbBroadGenres are the MusicBrainz genre and tag names that say as little as
+// a Discogs broad genre ("Electronic") does. MusicBrainz lists them, voted on
+// by users, beside specific ones ("deep house"), with nothing to tell the two
+// kinds apart, so they are told apart here: these go to Candidate.Genres, which
+// may only fill an empty genre, and every other name to Candidate.Styles, which
+// may replace a generic one. Names are compared lower-cased. "house" is not
+// here on purpose: it is a style. Extend the set from what a real dry run
+// proposes.
+var mbBroadGenres = map[string]bool{
+	"electronic":  true,
+	"rock":        true,
+	"pop":         true,
+	"hip hop":     true,
+	"hip-hop":     true,
+	"jazz":        true,
+	"classical":   true,
+	"folk":        true,
+	"country":     true,
+	"reggae":      true,
+	"latin":       true,
+	"blues":       true,
+	"funk":        true,
+	"soul":        true,
+	"funk / soul": true,
+	"r&b":         true,
+	"metal":       true,
+	"punk":        true,
+	"world":       true,
+	"soundtrack":  true,
+	"dance":       true,
+}
+
+// mbMinVotes is how many votes a genre or tag needs to count, when the
+// response says how many it has: one user's opinion is not enough to go on.
+const mbMinVotes = 2
+
+// A release year outside mbMinYear..(this year + mbYearsAhead) is not believed.
+const (
+	mbMinYear    = 1900
+	mbYearsAhead = 1 // releases are announced ahead of their date
+	mbYearDigits = 4
+)
+
+// mbVote is one genre or tag with the number of users who voted for it. Count
+// is nil when the response carries no count.
+type mbVote struct {
+	Name  string `json:"name"`
+	Count *int   `json:"count"`
+}
+
 // mbRecording is one search hit. The response shape (recordings[] with title,
-// artist-credit[], first-release-date and genres[]) is taken from the
-// MusicBrainz documentation as recalled when this was planned; it is
-// unconfirmed against a live response. If genres turn out to be absent from
-// search results, MusicBrainz supplies only the year.
+// artist-credit[], first-release-date, and genres[] or tags[] of name and
+// count) is taken from the MusicBrainz documentation as recalled when this was
+// planned; it is unconfirmed against a live response. In particular it is
+// unverified whether search results carry genres, tags, both or neither, so
+// tags are read when there are no genres. If neither is there, MusicBrainz
+// supplies only the year.
 type mbRecording struct {
 	Title        string `json:"title"`
 	ArtistCredit []struct {
 		Name       string `json:"name"`
 		Joinphrase string `json:"joinphrase"`
 	} `json:"artist-credit"`
-	FirstReleaseDate string `json:"first-release-date"`
-	Genres           []struct {
-		Name  string `json:"name"`
-		Count int    `json:"count"`
-	} `json:"genres"`
+	FirstReleaseDate string   `json:"first-release-date"`
+	Genres           []mbVote `json:"genres"`
+	Tags             []mbVote `json:"tags"`
 }
 
 // parseMusicBrainz reads a search response. An empty recordings array is a
 // no-match; a body with no recordings array at all (an error object, say) is an
-// error, so it is never cached as one. MusicBrainz knows no label for a
-// recording, so candidates carry none.
-func parseMusicBrainz(body []byte) ([]Candidate, error) {
+// error, so it is never cached as one. The recording search returns no label,
+// so candidates carry none. A year after maxYear is not believed.
+func parseMusicBrainz(body []byte, maxYear int) ([]Candidate, error) {
 	var r struct {
 		Recordings *[]mbRecording `json:"recordings"`
 	}
@@ -141,25 +192,68 @@ func parseMusicBrainz(body []byte) ([]Candidate, error) {
 		for _, ac := range rec.ArtistCredit {
 			artist.WriteString(ac.Name + ac.Joinphrase)
 		}
-		year := 0
-		if len(rec.FirstReleaseDate) >= 4 {
-			year, _ = strconv.Atoi(rec.FirstReleaseDate[:4])
+		votes := rec.Genres
+		if len(votes) == 0 {
+			// Tags are free-form, so they pass through the same rules.
+			votes = rec.Tags
 		}
-		// The genre most people voted for comes first.
-		sort.SliceStable(rec.Genres, func(i, j int) bool { return rec.Genres[i].Count > rec.Genres[j].Count })
-		var styles []string
-		for _, g := range rec.Genres {
-			styles = append(styles, titleWords(g.Name))
-		}
+		genres, styles := classify(votes)
 		out = append(out, Candidate{
 			Source: SourceMusicBrainz,
 			Artist: strings.TrimSpace(artist.String()),
 			Title:  rec.Title,
+			Genres: genres,
 			Styles: styles,
-			Year:   year,
+			Year:   mbYear(rec.FirstReleaseDate, maxYear),
 		})
 	}
 	return out, nil
+}
+
+// classify sorts votes into broad genres and specific styles (see
+// mbBroadGenres), each most-voted first and capitalised like Discogs's. A name
+// with a count below mbMinVotes is dropped; one with no count is kept, after
+// the counted ones.
+func classify(votes []mbVote) (genres, styles []string) {
+	count := func(v mbVote) int {
+		if v.Count == nil {
+			return 0
+		}
+		return *v.Count
+	}
+	votes = append([]mbVote(nil), votes...)
+	sort.SliceStable(votes, func(i, j int) bool { return count(votes[i]) > count(votes[j]) })
+	for _, v := range votes {
+		name := strings.Join(strings.Fields(v.Name), " ")
+		if name == "" || (v.Count != nil && *v.Count < mbMinVotes) {
+			continue
+		}
+		if mbBroadGenres[strings.ToLower(name)] {
+			genres = append(genres, titleWords(name))
+		} else {
+			styles = append(styles, titleWords(name))
+		}
+	}
+	return genres, styles
+}
+
+// mbYear reads the year a date ("2015-03-02", "2015") starts with: exactly
+// mbYearDigits ASCII digits, in mbMinYear..maxYear. Anything else is 0, unknown.
+func mbYear(date string, maxYear int) int {
+	digit := func(i int) bool { return i < len(date) && date[i] >= '0' && date[i] <= '9' }
+	for i := 0; i < mbYearDigits; i++ {
+		if !digit(i) {
+			return 0
+		}
+	}
+	if digit(mbYearDigits) {
+		return 0
+	}
+	year, err := strconv.Atoi(date[:mbYearDigits])
+	if err != nil || year < mbMinYear || year > maxYear {
+		return 0
+	}
+	return year
 }
 
 // titleWords capitalises each word: MusicBrainz genres are lower case

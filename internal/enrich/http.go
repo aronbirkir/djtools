@@ -141,6 +141,28 @@ func (f *fetcher) retryDelay(resp *http.Response, attempt int) time.Duration {
 	return wait
 }
 
+// maxQueryRunes caps how much of an artist or of a title is sent to a service.
+// Real names are far shorter; a tag holding something else must not become an
+// oversized request.
+const maxQueryRunes = 200
+
+// queryText makes tag text safe to send as search text: control characters
+// (NUL, tab, newline) become spaces, so the words around them stay apart, and
+// the text is cut to maxQueryRunes. Ordinary text passes unchanged. The cache
+// key is built from the query as given, not from this.
+func queryText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	if r := []rune(s); len(r) > maxQueryRunes {
+		s = string(r[:maxQueryRunes])
+	}
+	return s
+}
+
 // bodyExcerpt is the start of an error response, made safe to print: secrets
 // are removed before the cut (so a cut cannot leave half of one behind), then
 // control characters are dropped and whitespace is collapsed.
