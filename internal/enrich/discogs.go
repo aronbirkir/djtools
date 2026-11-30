@@ -54,13 +54,21 @@ var discogsSearchTypes = []string{typeMaster, typeRelease}
 // 2: masters are searched before releases, with a larger page, candidates
 // carry Popularity, and a title is also searched for without its brackets
 // (candidates carry Approx).
-const discogsCacheVersion = 2
+// 3: the artist is searched for without its featuring credit, and then the
+// first of several artists alone.
+const discogsCacheVersion = 3
+
+// discogsMaxRequests is the most search requests one lookup makes: every
+// search type for every title variant of every artist variant.
+const discogsMaxRequests = 8
 
 // Discogs looks tracks up through the Discogs database search.
 type Discogs struct {
 	Token   string
 	BaseURL string
 	fetcher
+	// maxRequests is discogsMaxRequests; a field so that a test can lower it.
+	maxRequests int
 }
 
 // NewDiscogs returns a Discogs source. An empty baseURL means the real API.
@@ -68,48 +76,62 @@ func NewDiscogs(token, baseURL string) *Discogs {
 	if baseURL == "" {
 		baseURL = discogsBase
 	}
-	return &Discogs{Token: token, BaseURL: baseURL, fetcher: newFetcher(discogsInterval, time.Minute, discogsTimeout)}
+	return &Discogs{Token: token, BaseURL: baseURL, maxRequests: discogsMaxRequests,
+		fetcher: newFetcher(discogsInterval, time.Minute, discogsTimeout)}
 }
 
 func (d *Discogs) Name() string { return SourceDiscogs }
 
 // Pacing is how far apart requests are spaced, and how many one track can
-// take: every search type for every title variant.
+// take: discogsMaxRequests.
 func (d *Discogs) Pacing() []Pacing {
-	return []Pacing{{Source: d.Name(), Interval: d.Interval, PerTrack: len(discogsSearchTypes) * maxTitleVariants}}
+	return []Pacing{{Source: d.Name(), Interval: d.Interval, PerTrack: discogsMaxRequests}}
 }
 
 func (d *Discogs) CacheVersion() int { return discogsCacheVersion }
 
-// Lookup searches for q. Each of titleVariants(q.Title) is tried in turn, and
-// for each one every one of discogsSearchTypes, one paced request each; the
-// first search whose candidates hold a usable match (see usable) is the
-// answer. Candidates found under a variant that left a remix or version
-// bracket out carry what was left out in Approx. When no search has a usable
-// match, the candidates of all of them are returned together, so the caller
-// can still report how weak the best was. With no artist or no title there is
-// nothing to search for: that is a no-match, and no request is made.
+// Lookup searches for q. Each of artistVariants(q.Artist) is tried in turn;
+// for each one every one of titleVariants(q.Title), and for each of those
+// every one of discogsSearchTypes, one paced request each and never more than
+// discogsMaxRequests in all. The first search whose candidates hold a usable
+// match (see usable) is the answer; candidates are judged against q as it
+// stands, whichever variant found them. Candidates found under a title variant
+// that left a remix or version bracket out carry what was left out in Approx.
+// When no search has a usable match, the candidates of all of them are
+// returned together, so the caller can still report how weak the best was.
+// With no artist or no title there is nothing to search for: that is a
+// no-match, and no request is made.
 func (d *Discogs) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
-	artist := queryText(q.Artist)
-	if strings.TrimSpace(artist) == "" || strings.TrimSpace(queryText(q.Title)) == "" {
+	if strings.TrimSpace(queryText(q.Artist)) == "" || strings.TrimSpace(queryText(q.Title)) == "" {
 		return nil, nil
 	}
 	var unusable []Candidate
-	for _, variant := range titleVariants(q.Title) {
-		title := queryText(variant.Title)
-		if strings.TrimSpace(title) == "" {
+	requests := 0
+	for _, artist := range artistVariants(q.Artist) {
+		artist = queryText(artist)
+		if strings.TrimSpace(artist) == "" {
 			continue
 		}
-		for _, typ := range discogsSearchTypes {
-			cands, err := d.search(ctx, typ, artist, title)
-			if err != nil {
-				return nil, err
+		for _, variant := range titleVariants(q.Title) {
+			title := queryText(variant.Title)
+			if strings.TrimSpace(title) == "" {
+				continue
 			}
-			cands = noted(cands, variant.approx())
-			if usable(q, cands) {
-				return cands, nil
+			for _, typ := range discogsSearchTypes {
+				if requests >= d.maxRequests {
+					return unusable, nil
+				}
+				requests++
+				cands, err := d.search(ctx, typ, artist, title)
+				if err != nil {
+					return nil, err
+				}
+				cands = noted(cands, variant.approx())
+				if usable(q, cands) {
+					return cands, nil
+				}
+				unusable = append(unusable, cands...)
 			}
-			unusable = append(unusable, cands...)
 		}
 	}
 	return unusable, nil

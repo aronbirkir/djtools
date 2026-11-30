@@ -189,9 +189,9 @@ const (
 type Pacing struct {
 	Source   string
 	Interval time.Duration
-	// PerTrack is the most requests one track can take: a source tries a
-	// title in more than one form, and Discogs searches more than one type.
-	// 0 or 1 means one.
+	// PerTrack is the most requests one track can take: a source tries an
+	// artist and a title in more than one form, and Discogs searches more than
+	// one type. 0 or 1 means one.
 	PerTrack int
 }
 

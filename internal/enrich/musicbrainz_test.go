@@ -764,8 +764,8 @@ func TestMusicBrainzTriesTheTitleWithoutItsBrackets(t *testing.T) {
 	if want := approxPrefix + "(Disco Purrfection Version)"; len(cands) != 1 || cands[0].Approx != want {
 		t.Errorf("candidates %+v; want one, noted %q", cands, want)
 	}
-	if most := m.Pacing()[0].PerTrack; most != maxTitleVariants || len(*seen) > most {
-		t.Errorf("%d requests for one track; Pacing says at most %d, want %d", len(*seen), most, maxTitleVariants)
+	if most := m.Pacing()[0].PerTrack; most != maxArtistVariants*maxTitleVariants || len(*seen) > most {
+		t.Errorf("%d requests for one track; Pacing says at most %d, want %d", len(*seen), most, maxArtistVariants*maxTitleVariants)
 	}
 
 	// Found as tagged: one request, no note. No brackets: one request.
@@ -778,6 +778,38 @@ func TestMusicBrainzTriesTheTitleWithoutItsBrackets(t *testing.T) {
 	m, seen = mbVariants(t, bare, stripped)
 	if _, err := m.Lookup(context.Background(), bare); err != nil || !reflect.DeepEqual(*seen, []string{second}) {
 		t.Errorf("no brackets: queries %v, err %v; want only %v", *seen, err, second)
+	}
+}
+
+// MusicBrainz is asked for the same artist variants as Discogs, in order, each
+// with every title variant; the artist as tagged with its credit is not sent.
+func TestMusicBrainzTriesTheArtistVariants(t *testing.T) {
+	q := Query{Artist: "Macklemore & Ryan Lewis feat. Wanz", Title: "Thrift Shop (Radio Edit)"}
+	var all []string
+	for _, artist := range artistVariants(q.Artist) {
+		for _, title := range titleVariants(q.Title) {
+			all = append(all, luceneQuery(Query{Artist: artist, Title: title.Title}))
+		}
+	}
+	if len(all) != maxArtistVariants*maxTitleVariants {
+		t.Fatalf("test is broken: %d queries, want every variant", len(all))
+	}
+
+	// Found under the artist without the credit: one request.
+	m, seen := mbVariants(t, q, q.Title, all[0])
+	cands, err := m.Lookup(context.Background(), q)
+	if err != nil || !usable(q, cands) || !reflect.DeepEqual(*seen, all[:1]) {
+		t.Errorf("found without the credit: candidates %+v, err %v, queries\n%v\nwant\n%v", cands, err, *seen, all[:1])
+	}
+
+	// Found nowhere: every variant, in order, and no more than Pacing says.
+	m, seen = mbVariants(t, q, q.Title)
+	cands, err = m.Lookup(context.Background(), q)
+	if err != nil || len(cands) != 0 || !reflect.DeepEqual(*seen, all) {
+		t.Errorf("found nowhere: candidates %+v, err %v, queries\n%v\nwant\n%v", cands, err, *seen, all)
+	}
+	if most := m.Pacing()[0].PerTrack; len(*seen) != most {
+		t.Errorf("%d requests; Pacing says at most %d", len(*seen), most)
 	}
 }
 

@@ -347,6 +347,56 @@ func TestTitleVariants(t *testing.T) {
 	}
 }
 
+// The first eight are the artist tags that found nothing in the second real
+// dry run (2026-11-30).
+func TestArtistVariants(t *testing.T) {
+	tests := []struct {
+		artist string
+		want   []string
+	}{
+		{"Daft Punk feat. Pharrell Williams", []string{"Daft Punk"}},
+		{"Major Lazer feat. MØ & DJ Snake", []string{"Major Lazer"}},
+		{"Macklemore & Ryan Lewis feat. Wanz", []string{"Macklemore & Ryan Lewis", "Macklemore"}},
+		{"Christian Falk Feat. Robyn", []string{"Christian Falk"}},
+		{"Erick E Ft. Gina J", []string{"Erick E"}},
+		{"Fatboy Slim Feat Lazy Rich", []string{"Fatboy Slim"}},
+		{"Kortezman Feat. Rozalla", []string{"Kortezman"}},
+		{"Crazibiza, Jerome Robins vs. Hysteric Ego", []string{"Crazibiza, Jerome Robins vs. Hysteric Ego", "Crazibiza"}},
+		{"Simon & Garfunkel", []string{"Simon & Garfunkel", "Simon"}},
+		// "and" joins nothing: it is part of the name.
+		{"Kool And The Gang", []string{"Kool And The Gang"}},
+		{"Daft Punk", []string{"Daft Punk"}},
+		{"  Daft Punk  ", []string{"  Daft Punk  "}},
+		// Every other way of writing the credit, and of joining artists.
+		{"Disclosure ft Sam Smith", []string{"Disclosure"}},
+		{"Disclosure featuring Sam Smith", []string{"Disclosure"}},
+		{"Disclosure FEAT.Sam Smith", []string{"Disclosure"}},
+		{"Disclosure (feat. Sam Smith)", []string{"Disclosure"}},
+		{"Disclosure [Ft. Sam Smith]", []string{"Disclosure"}},
+		{"Alpha vs Beta", []string{"Alpha vs Beta", "Alpha"}},
+		{"Alpha VS. Beta", []string{"Alpha VS. Beta", "Alpha"}},
+		{"Alpha x Beta", []string{"Alpha x Beta", "Alpha"}},
+		{"Alpha X Beta", []string{"Alpha X Beta", "Alpha"}},
+		{"Alpha with Beta", []string{"Alpha with Beta", "Alpha"}},
+		{"Alpha,Beta", []string{"Alpha,Beta", "Alpha"}},
+		// A separator needs something on both sides, and words around it.
+		{"Xavier Maxwell", []string{"Xavier Maxwell"}},
+		{"Defeat Featherweight", []string{"Defeat Featherweight"}},
+		// Nothing would be left: the artist as tagged.
+		{"(feat. Somebody)", []string{"(feat. Somebody)"}},
+		{"", []string{""}},
+	}
+	for _, tc := range tests {
+		got := artistVariants(tc.artist)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("artistVariants(%q) = %q, want %q", tc.artist, got, tc.want)
+		}
+		if len(got) == 0 || len(got) > maxArtistVariants {
+			t.Errorf("artistVariants(%q) has %d variants, want 1 to %d", tc.artist, len(got), maxArtistVariants)
+		}
+	}
+}
+
 // Every bracket in the neutral set is dropped without a note, however it is
 // cased or punctuated; a remix beside it still is one.
 func TestNeutralBracketsAreDroppedWithoutANote(t *testing.T) {

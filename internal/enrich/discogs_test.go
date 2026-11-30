@@ -711,10 +711,12 @@ func TestDiscogsTriesTheTitleWithoutItsBrackets(t *testing.T) {
 	if err != nil || len(cands) != 0 || !reflect.DeepEqual(*seen, everySearch(tagged, stripped)) {
 		t.Errorf("found nowhere: candidates %+v, err %v, searched %v; want %v", cands, err, *seen, everySearch(tagged, stripped))
 	}
+	// One artist variant: every search for every title variant, which is within
+	// what Pacing promises.
 	most := d.Pacing()[0].PerTrack
-	if len(*seen) != most || most != len(discogsSearchTypes)*maxTitleVariants {
-		t.Errorf("%d requests for one track; Pacing says at most %d, and that should be %d searches times %d variants",
-			len(*seen), most, len(discogsSearchTypes), maxTitleVariants)
+	if len(*seen) != len(discogsSearchTypes)*maxTitleVariants || len(*seen) > most || most != discogsMaxRequests {
+		t.Errorf("%d requests for one track; want %d searches times %d title variants, within the %d Pacing names (%d)",
+			len(*seen), len(discogsSearchTypes), maxTitleVariants, most, discogsMaxRequests)
 	}
 }
 
@@ -772,5 +774,133 @@ func TestAnOriginalMixFoundWithoutItsBracketStaysStrong(t *testing.T) {
 	}
 	if want := append(everySearch(q.Title), search{typeMaster, "Bonga"}); !reflect.DeepEqual(*seen, want) {
 		t.Errorf("searched\n%v\nwant\n%v", *seen, want)
+	}
+}
+
+// artistSearch is one request as an artist-variant test saw it.
+type artistSearch struct{ Artist, Type, Track string }
+
+// artistDiscogs answers a search whose artist is a key of known with the
+// single of the searched track, credited to that key's value (Discogs answers
+// a search for one artist with releases credited to several), and any other
+// with nothing. It records every search in order.
+func artistDiscogs(t *testing.T, known map[string]string) (*Discogs, *[]artistSearch) {
+	t.Helper()
+	seen := new([]artistSearch)
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		v := r.URL.Query()
+		s := artistSearch{v.Get(paramArtist), v.Get(paramType), v.Get(paramTrack)}
+		*seen = append(*seen, s)
+		if credited, ok := known[s.Artist]; ok {
+			fmt.Fprintf(w, `{"results":[{"title":%q,"year":"2013","label":["Test Label"],"style":["Funk"]}]}`, credited+" - "+s.Track)
+			return
+		}
+		w.Write([]byte(noResults))
+	})
+	return d, seen
+}
+
+// Measured live in the second real dry run (2026-11-30): type=master with
+// artist "Daft Punk feat. Pharrell Williams", track "Get Lucky" found nothing
+// and artist "Daft Punk" two results; "Major Lazer feat. MØ & DJ Snake" /
+// "Lean On" nothing and "Major Lazer" four.
+func TestDiscogsSearchesForTheArtistWithoutTheFeaturingCredit(t *testing.T) {
+	for _, tc := range []struct {
+		q     Query
+		found string
+	}{
+		{Query{Artist: "Daft Punk feat. Pharrell Williams", Title: "Get Lucky"}, "Daft Punk"},
+		{Query{Artist: "Major Lazer feat. MØ & DJ Snake", Title: "Lean On"}, "Major Lazer"},
+	} {
+		d, seen := artistDiscogs(t, map[string]string{tc.found: tc.found})
+		cands, err := d.Lookup(context.Background(), tc.q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Scored against the artist as tagged, the stripped artist is strong.
+		if m, ok := Rank(tc.q, cands); !ok || m.Band != BandStrong || m.Candidate.Artist != tc.found {
+			t.Errorf("%s: match %+v (found %v) from %d candidates; want a %s match by %q",
+				tc.q.Artist, m, ok, len(cands), BandStrong, tc.found)
+		}
+		// One request, and the artist as tagged is never sent.
+		if want := []artistSearch{{tc.found, typeMaster, tc.q.Title}}; !reflect.DeepEqual(*seen, want) {
+			t.Errorf("%s: searched\n%v\nwant\n%v", tc.q.Artist, *seen, want)
+		}
+	}
+}
+
+// everyArtistSearch is the searches a lookup of q makes when none finds
+// anything: for each artist variant, for each title variant, every search type.
+func everyArtistSearch(q Query) []artistSearch {
+	var all []artistSearch
+	for _, artist := range artistVariants(q.Artist) {
+		for _, title := range titleVariants(q.Title) {
+			for _, typ := range discogsSearchTypes {
+				all = append(all, artistSearch{artist, typ, title.Title})
+			}
+		}
+	}
+	return all
+}
+
+// A tag with a featuring credit, several artists and a bracketed title is the
+// most one lookup can ask for.
+func TestDiscogsTriesArtistVariantsInOrderAndWithinTheCap(t *testing.T) {
+	q := Query{Artist: "Macklemore & Ryan Lewis feat. Wanz", Title: "Thrift Shop (Radio Edit)"}
+	artists := artistVariants(q.Artist)
+	if len(artists) != maxArtistVariants || len(titleVariants(q.Title)) != maxTitleVariants {
+		t.Fatalf("test is broken: %q and %q do not have every variant", q.Artist, q.Title)
+	}
+	all := everyArtistSearch(q)
+	if len(all) != discogsMaxRequests || maxArtistVariants*maxTitleVariants*len(discogsSearchTypes) > discogsMaxRequests {
+		t.Fatalf("every variant in every search is %d requests; the cap is %d", len(all), discogsMaxRequests)
+	}
+	perArtist := len(all) / len(artists)
+
+	// Found nowhere: everything is asked, in order, and that is what the pace
+	// note is told.
+	d, seen := artistDiscogs(t, nil)
+	cands, err := d.Lookup(context.Background(), q)
+	if err != nil || len(cands) != 0 || !reflect.DeepEqual(*seen, all) {
+		t.Errorf("found nowhere: candidates %+v, err %v, searched\n%v\nwant\n%v", cands, err, *seen, all)
+	}
+	if most := d.Pacing()[0].PerTrack; most != discogsMaxRequests || len(*seen) != most {
+		t.Errorf("%d requests; Pacing says at most %d, want %d", len(*seen), most, discogsMaxRequests)
+	}
+	for _, s := range *seen {
+		if s.Artist == q.Artist {
+			t.Errorf("the artist as tagged was sent: %+v", s)
+		}
+	}
+
+	// Found under the artist without the credit: the first request answers.
+	d, seen = artistDiscogs(t, map[string]string{artists[0]: artists[0]})
+	if cands, err = d.Lookup(context.Background(), q); err != nil || !usable(q, cands) || !reflect.DeepEqual(*seen, all[:1]) {
+		t.Errorf("found without the credit: candidates %+v, err %v, searched %v; want %v", cands, err, *seen, all[:1])
+	}
+
+	// Found only under the first artist alone, on a release credited to both:
+	// every search for the first variant, then one.
+	d, seen = artistDiscogs(t, map[string]string{artists[1]: artists[0]})
+	cands, err = d.Lookup(context.Background(), q)
+	if err != nil || len(cands) != 1 || cands[0].Artist != artists[0] || !reflect.DeepEqual(*seen, all[:perArtist+1]) {
+		t.Errorf("found under the first artist: candidates %+v, err %v, searched\n%v\nwant\n%v", cands, err, *seen, all[:perArtist+1])
+	}
+
+	// A release credited to the first artist alone is judged against the whole
+	// tag, and is too weak here: the search goes on, and its candidates come
+	// back with the rest so the skip line can say how weak the best was.
+	d, seen = artistDiscogs(t, map[string]string{artists[1]: artists[1]})
+	cands, err = d.Lookup(context.Background(), q)
+	if err != nil || usable(q, cands) || len(cands) != perArtist || !reflect.DeepEqual(*seen, all) {
+		t.Errorf("credited to the first artist alone: %d candidates (usable %v), err %v, %d requests; want %d weak ones after %d",
+			len(cands), usable(q, cands), err, len(*seen), perArtist, len(all))
+	}
+
+	// The cap holds whatever the variants would add up to.
+	d, seen = artistDiscogs(t, nil)
+	d.maxRequests = perArtist + 1
+	if _, err = d.Lookup(context.Background(), q); err != nil || !reflect.DeepEqual(*seen, all[:perArtist+1]) {
+		t.Errorf("capped at %d: err %v, searched %v", d.maxRequests, err, *seen)
 	}
 }

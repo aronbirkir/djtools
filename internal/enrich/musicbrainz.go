@@ -44,7 +44,9 @@ const (
 // only the MusicBrainz entries are looked up again.
 // 2: the query groups terms instead of quoting phrases, and a title is also
 // searched for without its brackets (candidates carry Approx).
-const mbCacheVersion = 2
+// 3: the artist is searched for without its featuring credit, and then the
+// first of several artists alone.
+const mbCacheVersion = 3
 
 // luceneSpecial holds the characters the Lucene query syntax gives a meaning
 // to. Each is escaped with a backslash.
@@ -71,38 +73,44 @@ func NewMusicBrainz(baseURL string) *MusicBrainz {
 func (m *MusicBrainz) Name() string { return SourceMusicBrainz }
 
 // Pacing is how far apart requests are spaced, and how many one track can
-// take: one for every title variant.
+// take: one for every title variant of every artist variant.
 func (m *MusicBrainz) Pacing() []Pacing {
-	return []Pacing{{Source: m.Name(), Interval: m.Interval, PerTrack: maxTitleVariants}}
+	return []Pacing{{Source: m.Name(), Interval: m.Interval, PerTrack: maxArtistVariants * maxTitleVariants}}
 }
 
 func (m *MusicBrainz) CacheVersion() int { return mbCacheVersion }
 
-// Lookup searches for q, trying each of titleVariants(q.Title) in turn, one
-// paced request each, and stopping at the first whose candidates hold a usable
-// match (see usable). Candidates found under a variant that left a remix or
-// version bracket out carry what was left out in Approx. When no variant has a
-// usable match the candidates of all of them are returned together. With no
-// artist or no title there is nothing to search for: that is a no-match, and
-// no request is made.
+// Lookup searches for q, trying each of artistVariants(q.Artist) in turn and
+// for each one every one of titleVariants(q.Title), one paced request each,
+// and stopping at the first whose candidates hold a usable match (see usable);
+// candidates are judged against q as it stands. Candidates found under a title
+// variant that left a remix or version bracket out carry what was left out in
+// Approx. When no variant has a usable match the candidates of all of them are
+// returned together. With no artist or no title there is nothing to search
+// for: that is a no-match, and no request is made.
 func (m *MusicBrainz) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	if strings.TrimSpace(queryText(q.Artist)) == "" || strings.TrimSpace(queryText(q.Title)) == "" {
 		return nil, nil
 	}
 	var unusable []Candidate
-	for _, variant := range titleVariants(q.Title) {
-		if strings.TrimSpace(queryText(variant.Title)) == "" {
+	for _, artist := range artistVariants(q.Artist) {
+		if strings.TrimSpace(queryText(artist)) == "" {
 			continue
 		}
-		cands, err := m.search(ctx, Query{Artist: q.Artist, Title: variant.Title})
-		if err != nil {
-			return nil, err
+		for _, variant := range titleVariants(q.Title) {
+			if strings.TrimSpace(queryText(variant.Title)) == "" {
+				continue
+			}
+			cands, err := m.search(ctx, Query{Artist: artist, Title: variant.Title})
+			if err != nil {
+				return nil, err
+			}
+			cands = noted(cands, variant.approx())
+			if usable(q, cands) {
+				return cands, nil
+			}
+			unusable = append(unusable, cands...)
 		}
-		cands = noted(cands, variant.approx())
-		if usable(q, cands) {
-			return cands, nil
-		}
-		unusable = append(unusable, cands...)
 	}
 	return unusable, nil
 }

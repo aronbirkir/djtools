@@ -320,16 +320,7 @@ func (v titleVariant) approx() string {
 // were not neutral. A title with no credit and no bracket yields itself alone,
 // unchanged; so does one that would be left empty.
 func titleVariants(title string) []titleVariant {
-	first := bracketed.ReplaceAllStringFunc(title, func(b string) string {
-		if featuringCredit.MatchString(b[1 : len(b)-1]) {
-			return " "
-		}
-		return b
-	})
-	first = featuringPart.ReplaceAllString(first, " ")
-	if first != title {
-		first = tidy(first)
-	}
+	first := withoutFeaturing(title)
 	if strings.TrimSpace(first) == "" {
 		first = title
 	}
@@ -343,6 +334,56 @@ func titleVariants(title string) []titleVariant {
 	}
 	if second := tidy(bracketed.ReplaceAllString(first, " ")); second != "" && second != tidy(first) {
 		variants = append(variants, titleVariant{Title: second, Dropped: dropped})
+	}
+	return variants
+}
+
+// withoutFeaturing is s without its featuring credits, a bracketed "(feat. X)"
+// and a bare "feat. X" alike, tidied; s itself, untouched, when it has none.
+func withoutFeaturing(s string) string {
+	out := bracketed.ReplaceAllStringFunc(s, func(b string) string {
+		if featuringCredit.MatchString(b[1 : len(b)-1]) {
+			return " "
+		}
+		return b
+	})
+	out = featuringPart.ReplaceAllString(out, " ")
+	if out != s {
+		out = tidy(out)
+	}
+	return out
+}
+
+// maxArtistVariants is the most forms of one artist a source is asked for.
+const maxArtistVariants = 2
+
+// artistSeparator is what joins several artists in one tag: a comma, "&",
+// "vs", "vs.", "x" or "with" between spaces. "and" is not one: it is as often
+// part of a name ("Kool And The Gang").
+var artistSeparator = regexp.MustCompile(`(?i)\s*[,&]\s*|\s+(?:vs\.?|x|with)\s+`)
+
+// artistVariants derives from a tag artist the artists to search for, in the
+// order to try them, at most maxArtistVariants. A search for the artist with a
+// featuring credit finds nothing ("Daft Punk feat. Pharrell Williams" found no
+// master of "Get Lucky", "Daft Punk" two), so the artist as tagged is not
+// among them when it carries one.
+//
+// The first is the artist without featuring credits. The second, when the
+// first still joins several artists (see artistSeparator), is the first of
+// them alone: "Macklemore & Ryan Lewis feat. Wanz" gives "Macklemore & Ryan
+// Lewis" and then "Macklemore". An artist that would be left empty yields
+// itself. Candidates are still scored against the artist as tagged, so a hit
+// for the first artist alone may well score lower.
+func artistVariants(artist string) []string {
+	first := withoutFeaturing(artist)
+	if strings.TrimSpace(first) == "" {
+		first = artist
+	}
+	variants := []string{first}
+	if at := artistSeparator.FindStringIndex(first); at != nil {
+		if lead := strings.TrimSpace(first[:at[0]]); lead != "" && lead != strings.TrimSpace(first) {
+			variants = append(variants, lead)
+		}
 	}
 	return variants
 }
