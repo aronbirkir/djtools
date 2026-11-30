@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Band is how far a match can be trusted.
@@ -105,15 +107,31 @@ func wordSet(s string) map[string]bool {
 
 var (
 	bracketed = regexp.MustCompile(`\([^)]*\)|\[[^\]]*\]`)
-	featuring = regexp.MustCompile(`\s(?:feat\.?|ft\.?|featuring)\s.*$`)
+	// "feat." and "ft." end the name even with no space after the dot; the bare
+	// words need one, so "feat" inside a name is left alone.
+	featuring = regexp.MustCompile(`\s(?:(?:feat|ft)\.|(?:feat|ft|featuring)\s).*$`)
 )
 
+// tokens lower-cases s and folds it to a comparable form: decomposed, with
+// combining marks dropped so "Björk" and "Bjork" (or NFC and NFD spellings of
+// the same name) agree. Featuring tails and brackets go first, then apostrophes
+// and dots are deleted inside words ("Don't" is "dont", "M.I.A." is "mia") and
+// any other punctuation separates words.
 func tokens(s string) []string {
-	s = strings.ToLower(s)
+	s = strings.ToLower(norm.NFD.String(s))
+	s = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) {
+			return -1
+		}
+		return r
+	}, s)
 	s = bracketed.ReplaceAllString(s, " ")
 	s = featuring.ReplaceAllString(s, "")
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		switch {
+		case r == '\'' || r == '\u2019' || r == '.':
+			return -1
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			return r
 		}
 		return ' '

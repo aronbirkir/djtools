@@ -17,6 +17,14 @@ func TestSimilarity(t *testing.T) {
 		{"disjoint", "Daft Punk", "Justice", 0},
 		{"empty", "", "Justice", 0},
 		{"partial", "Daft Punk", "Daft Punk Tribute", 2.0 / 3},
+		{"diaeresis folded", "Röyksopp", "Royksopp", 1},
+		{"umlaut folded", "Björk", "Bjork", 1},
+		{"NFC vs NFD", "Beyonc\u00e9", "Beyonce\u0301", 1},
+		{"combining mark does not split a word", "Bjo\u0308rk", "Bjork", 1},
+		{"apostrophe deleted", "Don't Stop", "Dont Stop", 1},
+		{"curly apostrophe deleted", "Don\u2019t Stop", "Dont Stop", 1},
+		{"dots deleted", "M.I.A.", "MIA", 1},
+		{"feat. without following space", "Disclosure feat.Sam Smith", "Disclosure", 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
