@@ -44,6 +44,16 @@ const otherVersionDetail = "only %q found for %s"
 // release's title: `from "Version"`.
 const noteAlbumFormat = "from %q"
 
+// noteBorrowedFormat is the note of an entry whose genre is not the matched
+// release's, which has no style to give, but that of the next candidate as
+// good (see lender); it takes that candidate's release:
+// `genre from "Peace Is The Mission"`.
+const noteBorrowedFormat = "genre from %q"
+
+// noteSeparator joins the notes of an entry that has more than one:
+// `from "Essentials"; genre from "Peace Is The Mission"`.
+const noteSeparator = "; "
+
 // maxConsecutiveFailures is how many lookups may fail one after another before
 // Build gives up: by then the source is down or refusing, and carrying on only
 // spends the rate limit on more failures.
@@ -85,8 +95,10 @@ type Entry struct {
 	Source              string
 	Matched             string // the matched candidate's artist, to judge the score by
 	// Note says why the entry needs a look before it is applied: the match is
-	// an album the track is on, not the track's own release (noteAlbumFormat).
-	// An entry with a note is never strong.
+	// an album the track is on, not the track's own release (noteAlbumFormat),
+	// or the genre was taken from another candidate (noteBorrowedFormat); both,
+	// joined by noteSeparator, when both hold. An entry with a note is never
+	// strong.
 	Note string
 }
 
@@ -170,6 +182,12 @@ func (s FieldSet) needsWork(f Fields) bool {
 // Build looks every track up and works out what would change in fields, the
 // fields the run works on: a track complete in those is left alone without a
 // lookup, and nothing is proposed for any other field. It never writes.
+//
+// What a match gives depends on what it is a match of (see Rank). A remix or
+// other version for which only the original was found is skipped
+// (ReasonOtherVersion). A match that is an album the track is on, and one
+// whose genre had to be taken from another candidate (see lender), are capped
+// at BandMedium and say so in Entry.Note.
 // progress, when non-nil, is called once for each track as soon as it has been
 // dealt with, in order. A track the run stops on is reported only when it went
 // into the plan.
@@ -261,12 +279,20 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 				releaseName(m.Candidate), strings.Join(versionBrackets(q.Title), " ")))
 			continue
 		}
-		note := ""
+		var notes []string
 		if onAnotherRelease(q, m.Candidate) {
-			note = fmt.Sprintf(noteAlbumFormat, m.Candidate.Release)
-			m.Band = min(m.Band, BandMedium)
+			notes = append(notes, fmt.Sprintf(noteAlbumFormat, m.Candidate.Release))
 		}
 		add := propose(cur, m.Candidate, fields)
+		if fields.Genre && IsGeneric(cur.Genre) && len(specificStyles(m.Candidate.Styles)) == 0 {
+			if from, ok := lender(m.Rest); ok {
+				add.Genre = specificStyles(from.Styles)[0]
+				notes = append(notes, fmt.Sprintf(noteBorrowedFormat, releaseName(from)))
+			}
+		}
+		if len(notes) > 0 {
+			m.Band = min(m.Band, BandMedium)
+		}
 		if add == (Fields{}) {
 			skip(ReasonNothingToAdd)
 			continue
@@ -275,7 +301,7 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 			Path: t.Path, Artist: q.Artist, Title: q.Title,
 			Old: cur, File: tags.Fields, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source, Matched: m.Candidate.Artist,
-			Note: note,
+			Note: strings.Join(notes, noteSeparator),
 		})
 		report(matchStatus(m))
 	}
@@ -289,6 +315,32 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 // stands for the recording and is not held to this.
 func onAnotherRelease(q Query, c Candidate) bool {
 	return c.Release != "" && !isTrack(q, c)
+}
+
+// lender is the candidate a genre may be borrowed from when the chosen one has
+// no specific style: the first of rest (Match.Rest: as good a match, and a
+// release of the track too when the chosen one is) that has one. Only the
+// genre is ever borrowed; label and year are the chosen candidate's. A
+// borrowed genre goes to review with a note, never straight into a file.
+func lender(rest []Candidate) (Candidate, bool) {
+	for _, c := range rest {
+		if len(specificStyles(c.Styles)) > 0 {
+			return c, true
+		}
+	}
+	return Candidate{}, false
+}
+
+// specificStyles is the styles that may become a genre: trimmed, and without
+// the generic ones.
+func specificStyles(styles []string) []string {
+	var specific []string
+	for _, style := range styles {
+		if style = strings.TrimSpace(style); !IsGeneric(style) {
+			specific = append(specific, style)
+		}
+	}
+	return specific
 }
 
 // releaseName names a candidate by its release, or by what else it has when
@@ -373,11 +425,8 @@ func propose(old Fields, c Candidate, fields FieldSet) Fields {
 		g := ""
 		switch {
 		case len(c.Styles) > 0:
-			for _, style := range c.Styles {
-				if style = strings.TrimSpace(style); !IsGeneric(style) {
-					g = style
-					break
-				}
+			if specific := specificStyles(c.Styles); len(specific) > 0 {
+				g = specific[0]
 			}
 		case strings.TrimSpace(old.Genre) == "" && len(c.Genres) > 0:
 			g = strings.TrimSpace(c.Genres[0])

@@ -629,6 +629,115 @@ func TestBuildSkipsAVersionWhenOnlyTheOriginalWasFound(t *testing.T) {
 	}
 }
 
+// release is a candidate by the test artist filed under title, with styles.
+func release(title string, year, popularity int, styles ...string) Candidate {
+	return Candidate{Source: SourceDiscogs, Artist: testArtist, Release: title, Label: title + " Label",
+		Year: year, Popularity: popularity, Styles: styles}
+}
+
+// The chosen release has no styles (in the second real dry run "Essentials"
+// sat, with none, among Major Lazer's styled masters): the genre is taken from
+// the next single, and the label and year still from the chosen one.
+func TestBuildBorrowsTheGenreWhenTheChosenReleaseHasNoStyles(t *testing.T) {
+	chosen := release(testTitle, 2015, 5000)
+	generic := release(testTitle+" (Radio Edit)", 2016, 4000, GenericGenres[0])
+	lender := release(testTitle+" (Extended Mix)", 2017, 3000, "Moombahton", "Dancehall")
+	p, _ := buildQuery(t, testQuery, lender, generic, chosen)
+	if len(p.Entries) != 1 {
+		t.Fatalf("entries %+v, skipped %v", p.Entries, p.Skipped)
+	}
+	e := p.Entries[0]
+	if want := (Fields{Genre: lender.Styles[0], Label: chosen.Label, Year: strconv.Itoa(chosen.Year)}); e.New != want {
+		t.Errorf("proposed %+v, want %+v: the genre borrowed, the rest the chosen release's", e.New, want)
+	}
+	// It goes to review, and says where the genre is from.
+	if want := fmt.Sprintf(noteBorrowedFormat, lender.Release); e.Band != BandMedium || e.Note != want || e.Score < StrongThreshold {
+		t.Errorf("band %s, note %q, score %v; want %s noted %q", e.Band, e.Note, e.Score, BandMedium, want)
+	}
+}
+
+// buildGenre is Build of the genre alone for one file tagged with q.
+func buildGenre(t *testing.T, q Query, cands ...Candidate) *Plan {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, q.Artist, q.Title, Fields{})
+	src := &fakeSource{results: map[Query][]Candidate{q: cands}}
+	p, err := Build(context.Background(), []Track{{Path: path}}, src, FieldSet{Genre: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A genre is borrowed only from a candidate that stayed in with the chosen
+// one: when the chosen release is the track's single, never from an album.
+func TestBuildBorrowsOnlyFromACandidateOfTheSameStanding(t *testing.T) {
+	single := release(testTitle, 2015, 5000)
+	album := release("Some Album", 2015, 9000, "Dancehall")
+	p := buildGenre(t, testQuery, album, single)
+	if len(p.Entries) != 0 || len(p.Skipped) != 1 || p.Skipped[0].Reason != ReasonNothingToAdd {
+		t.Errorf("a single with no styles beside an album: entries %+v, skipped %+v; want %q", p.Entries, p.Skipped, ReasonNothingToAdd)
+	}
+
+	// With no single, the albums stand alike: the chosen one's note and the
+	// borrowed genre's are both there.
+	bare := release("Essential Tracks", 2014, 9000)
+	p = buildGenre(t, testQuery, album, bare)
+	want := fmt.Sprintf(noteAlbumFormat, bare.Release) + noteSeparator + fmt.Sprintf(noteBorrowedFormat, album.Release)
+	if len(p.Entries) != 1 || p.Entries[0].New.Genre != album.Styles[0] || p.Entries[0].Band != BandMedium || p.Entries[0].Note != want {
+		t.Errorf("an album with no styles beside another: entries %+v, skipped %+v; want %q, %s, noted %q",
+			p.Entries, p.Skipped, album.Styles[0], BandMedium, want)
+	}
+
+	// A candidate that scores lower lends nothing.
+	lower := release(testTitle, 2015, 5000, "Dancehall")
+	lower.Artist = testArtist + " Tribute"
+	p = buildGenre(t, testQuery, lower, single)
+	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonNothingToAdd) {
+		t.Errorf("a lower score beside the single: entries %+v, skipped %+v; want %q", p.Entries, p.Skipped, ReasonNothingToAdd)
+	}
+
+	// A remix with a release of its own borrows from another such release, for
+	// review; never from the original.
+	const title = testTitle + " (Some Remix)"
+	q := Query{Artist: testArtist, Title: title}
+	remix := release(title, 2016, 500)
+	other := release(title+" [Radio Edit]", 2017, 400, "Tropical House")
+	original := release(testTitle, 2015, 600, "Pop Rock")
+	p = buildGenre(t, q, original, other, remix)
+	if len(p.Entries) != 1 || p.Entries[0].New.Genre != other.Styles[0] || p.Entries[0].Band != BandMedium {
+		t.Errorf("a remix borrowing from its other release: entries %+v, skipped %+v", p.Entries, p.Skipped)
+	}
+	p = buildGenre(t, q, original, remix)
+	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonNothingToAdd) {
+		t.Errorf("a remix with no styles beside the original: entries %+v, skipped %+v; want %q", p.Entries, p.Skipped, ReasonNothingToAdd)
+	}
+}
+
+// "Seeb - Breathe" had one master in the second real dry run, "SeeB Feat. Neev
+// - Breathe", with no styles: there is nobody to borrow from.
+func TestBuildHasNothingToAddWhenTheOnlyReleaseHasNoStyles(t *testing.T) {
+	q := Query{Artist: "Seeb", Title: "Breathe"}
+	p := buildGenre(t, q, Candidate{Source: SourceDiscogs, Artist: "SeeB Feat. Neev", Release: "Breathe"})
+	if len(p.Entries) != 0 || len(p.Skipped) != 1 || p.Skipped[0].Reason != ReasonNothingToAdd {
+		t.Errorf("entries %+v, skipped %+v; want %q", p.Entries, p.Skipped, ReasonNothingToAdd)
+	}
+}
+
+// The chosen candidate's broad genre gives way to a style borrowed from the
+// next one, and is used when there is nobody to borrow from.
+func TestBuildPrefersABorrowedStyleToABroadGenre(t *testing.T) {
+	broad := release(testTitle, 2015, 5000)
+	broad.Genres = []string{"Electronic"}
+	styled := release(testTitle, 2016, 4000, "Deep House")
+	if p := buildGenre(t, testQuery, styled, broad); len(p.Entries) != 1 || p.Entries[0].New.Genre != styled.Styles[0] || p.Entries[0].Band != BandMedium {
+		t.Errorf("entries %+v; want the borrowed style, %s", p.Entries, BandMedium)
+	}
+	if p := buildGenre(t, testQuery, broad); len(p.Entries) != 1 || p.Entries[0].New.Genre != broad.Genres[0] || p.Entries[0].Band != BandStrong || p.Entries[0].Note != "" {
+		t.Errorf("entries %+v; want the broad genre, %s, with no note", p.Entries, BandStrong)
+	}
+}
+
 // A match that is an album the track is on is never strong, and says which
 // album; one with no release title is not held to that.
 func TestBuildCapsAMatchOnAnotherReleaseAtMedium(t *testing.T) {

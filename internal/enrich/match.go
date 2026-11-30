@@ -45,6 +45,10 @@ type Match struct {
 	// describes another recording than the one asked for: nothing of it may be
 	// used.
 	OtherVersion bool
+	// Rest is the candidates Candidate was chosen ahead of: those that share
+	// the best score and stayed in with it (the other releases of the track
+	// when there are any; see Rank), in the order of preference.
+	Rest []Candidate
 }
 
 // popularityShare is the share of the most popular tied candidate's
@@ -84,11 +88,13 @@ func Rank(q Query, cands []Candidate) (Match, bool) {
 		return Match{}, false
 	}
 	tied, found := trackReleases(q, tied)
+	ordered := orderTied(tied)
 	return Match{
-		Candidate:    orderTied(tied)[0],
+		Candidate:    ordered[0],
 		Score:        best,
 		Band:         bandFor(best),
 		OtherVersion: !found && isVersionTitle(q.Title),
+		Rest:         ordered[1:],
 	}, true
 }
 
