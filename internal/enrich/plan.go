@@ -3,6 +3,7 @@ package enrich
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,8 +21,17 @@ const (
 	ReasonLookupFailed = "lookup failed"
 )
 
+// maxConsecutiveFailures is how many lookups may fail one after another before
+// Build gives up: by then the source is down or refusing, and carrying on only
+// spends the rate limit on more failures.
+const maxConsecutiveFailures = 5
+
+// ErrTooManyFailures means Build stopped after maxConsecutiveFailures lookups
+// failed in a row.
+var ErrTooManyFailures = errors.New("too many lookups failed in a row")
+
 // progressEvery is how many tracks pass between progress callbacks.
-const progressEvery = 50
+const progressEvery = 10
 
 // Entry is one file's proposed change.
 type Entry struct {
@@ -44,14 +54,19 @@ type Plan struct {
 // Build looks every track up and works out what would change. It never writes.
 // progress, when non-nil, is called every progressEvery tracks.
 //
-// It stops with an error only when the run cannot continue: the source rejected
-// the credentials, or ctx was cancelled. Any other lookup error is recorded in
-// Failed and the run moves on.
+// Most lookup errors are recorded in Failed and the run moves on. It stops
+// early, returning the plan so far together with the error, when carrying on is
+// pointless: ctx was cancelled (the context's error), the cache cannot be
+// written (ErrCacheWrite), or maxConsecutiveFailures lookups in a row failed
+// (ErrTooManyFailures). A cache hit is a success and ends such a row. When the
+// source rejects the credentials it returns ErrUnauthorized and no plan.
 func Build(ctx context.Context, tracks []Track, src Source, progress func(done, total int)) (*Plan, error) {
 	p := &Plan{}
+	defer p.sort() // on every way out, so a partial plan is ordered too
+	failedInARow := 0
 	for i, t := range tracks {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return p, err
 		}
 		if progress != nil && i > 0 && i%progressEvery == 0 {
 			progress(i, len(tracks))
@@ -76,12 +91,21 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 		}
 		cands, err := src.Lookup(ctx, q)
 		if err != nil {
-			if errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
+			switch {
+			case ctx.Err() != nil:
+				return p, ctx.Err()
+			case errors.Is(err, ErrUnauthorized):
 				return nil, err
+			case errors.Is(err, ErrCacheWrite):
+				return p, err
 			}
 			p.Failed = append(p.Failed, Skip{t.Path, ReasonLookupFailed + ": " + err.Error()})
+			if failedInARow++; failedInARow >= maxConsecutiveFailures {
+				return p, fmt.Errorf("%w (%d); the last error: %v", ErrTooManyFailures, failedInARow, err)
+			}
 			continue
 		}
+		failedInARow = 0
 		m, ok := Rank(q, cands)
 		if !ok || m.Band == BandWeak {
 			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonNoMatch})
@@ -98,10 +122,13 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source,
 		})
 	}
+	return p, nil
+}
+
+func (p *Plan) sort() {
 	sort.Slice(p.Entries, func(i, j int) bool { return p.Entries[i].Path < p.Entries[j].Path })
 	sort.Slice(p.Skipped, func(i, j int) bool { return p.Skipped[i].Name < p.Skipped[j].Name })
 	sort.Slice(p.Failed, func(i, j int) bool { return p.Failed[i].Name < p.Failed[j].Name })
-	return p, nil
 }
 
 // current is each field's effective value: the file's own when it has one,

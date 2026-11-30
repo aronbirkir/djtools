@@ -3,6 +3,7 @@ package enrich
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -253,5 +254,122 @@ func TestBuildTakesTheFirstStyleThatIsNotGeneric(t *testing.T) {
 	p := buildOne(t, Fields{Genre: GenericGenres[1], Label: "L", Year: "2000"}, src)
 	if len(p.Entries) != 1 || p.Entries[0].New.Genre != "Euro House" {
 		t.Errorf("want the second style, the first being generic: entries %+v skipped %v", p.Entries, p.Skipped)
+	}
+}
+
+// numbered writes n tagged files and returns their tracks and queries, in order.
+func numbered(t *testing.T, n int) ([]Track, []Query) {
+	t.Helper()
+	dir := t.TempDir()
+	var tracks []Track
+	var queries []Query
+	for i := 0; i < n; i++ {
+		title := fmt.Sprintf("%s %02d", testTitle, i)
+		path := filepath.Join(dir, fmt.Sprintf("%02d.mp3", i))
+		writeMP3(t, path, testArtist, title, Fields{})
+		tracks = append(tracks, Track{Path: path})
+		queries = append(queries, Query{Artist: testArtist, Title: title})
+	}
+	return tracks, queries
+}
+
+func TestBuildStopsAfterTooManyFailuresInARow(t *testing.T) {
+	tracks, _ := numbered(t, maxConsecutiveFailures+3)
+	src := &fakeSource{err: errors.New("network down")}
+	p, err := Build(context.Background(), tracks, src, nil)
+	if !errors.Is(err, ErrTooManyFailures) {
+		t.Fatalf("err = %v, want ErrTooManyFailures", err)
+	}
+	if src.calls != maxConsecutiveFailures {
+		t.Errorf("made %d lookups, want to stop after %d", src.calls, maxConsecutiveFailures)
+	}
+	if p == nil || len(p.Failed) != maxConsecutiveFailures {
+		t.Errorf("want the partial plan with %d failures, got %+v", maxConsecutiveFailures, p)
+	}
+}
+
+func TestBuildASuccessStartsTheFailureCountAgain(t *testing.T) {
+	// Failures on both sides of one success, each run one short of the limit.
+	run := maxConsecutiveFailures - 1
+	tracks, queries := numbered(t, 2*run+1)
+	good := queries[run]
+	boom := errors.New("network down")
+
+	failing := map[Query]error{}
+	for i, q := range queries {
+		if i != run {
+			failing[q] = boom
+		}
+	}
+	src := &fakeSource{failing: failing, results: map[Query][]Candidate{good: {strongCandidate()}}}
+	p, err := Build(context.Background(), tracks, src, nil)
+	if err != nil || len(p.Failed) != 2*run || len(p.Entries) != 1 {
+		t.Errorf("a success: err %v, %d failed, %d entries", err, len(p.Failed), len(p.Entries))
+	}
+
+	// A cache hit is a success too, though the source behind it is failing.
+	cache := mustLoad(t, filepath.Join(t.TempDir(), "c.json"))
+	warm := &Cached{Inner: &fakeSource{results: map[Query][]Candidate{good: {strongCandidate()}}}, Cache: cache}
+	if _, err := warm.Lookup(context.Background(), good); err != nil {
+		t.Fatal(err)
+	}
+	down := &fakeSource{err: boom}
+	p, err = Build(context.Background(), tracks, &Cached{Inner: down, Cache: cache}, nil)
+	if err != nil || len(p.Failed) != 2*run || len(p.Entries) != 1 || down.calls != 2*run {
+		t.Errorf("a cache hit: err %v, %d failed, %d entries, %d lookups", err, len(p.Failed), len(p.Entries), down.calls)
+	}
+}
+
+func TestBuildStopsWhenTheCacheCannotBeWritten(t *testing.T) {
+	tracks, queries := numbered(t, 3)
+	src := &fakeSource{
+		results: map[Query][]Candidate{queries[0]: {strongCandidate()}},
+		failing: map[Query]error{queries[1]: fmt.Errorf("%w: disk full", ErrCacheWrite)},
+	}
+	p, err := Build(context.Background(), tracks, src, nil)
+	if !errors.Is(err, ErrCacheWrite) {
+		t.Fatalf("err = %v, want ErrCacheWrite", err)
+	}
+	if src.calls != 2 {
+		t.Errorf("made %d lookups, want to stop at the second", src.calls)
+	}
+	if p == nil || len(p.Entries) != 1 || len(p.Failed) != 0 {
+		t.Errorf("want the partial plan with the first track's entry, got %+v", p)
+	}
+}
+
+func TestBuildReturnsThePartialPlanWhenCancelled(t *testing.T) {
+	for name, cancelDuring := range map[string]int{"between lookups": 0, "during a lookup": 1} {
+		tracks, queries := numbered(t, 3)
+		ctx, cancel := context.WithCancel(context.Background())
+		src := &fakeSource{
+			results: map[Query][]Candidate{queries[0]: {strongCandidate()}},
+			failing: map[Query]error{queries[1]: context.Canceled},
+		}
+		src.before = func(q Query) {
+			if q == queries[cancelDuring] {
+				cancel()
+			}
+		}
+		p, err := Build(ctx, tracks, src, nil)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s: err = %v, want context.Canceled", name, err)
+		}
+		if p == nil || len(p.Entries) != 1 || len(p.Failed) != 0 {
+			t.Errorf("%s: want the partial plan with the first track's entry, got %+v", name, p)
+		}
+	}
+}
+
+// tuningRun is the size of the first real run (dj enrich --dry-run --limit 50).
+const tuningRun = 50
+
+func TestBuildReportsProgressDuringTheTuningRun(t *testing.T) {
+	calls := 0
+	// Tracks with no file are skipped as unreadable, but still counted.
+	Build(context.Background(), make([]Track, tuningRun), &fakeSource{}, func(done, total int) { calls++ })
+	if calls == 0 {
+		t.Errorf("a run of %d tracks reported no progress (progressEvery = %d)", tuningRun, progressEvery)
 	}
 }

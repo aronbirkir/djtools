@@ -3,6 +3,7 @@ package enrich
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -92,9 +93,103 @@ func TestDryRunShowsThePlanAndChangesNothing(t *testing.T) {
 
 func TestWithoutDryRunTheTagWritingIsNotAvailableYet(t *testing.T) {
 	c, src := newCollection(t)
-	code, _, _ := run(t, c.config(), src, "")
+	code, _, errOut := run(t, c.config(), src, "")
 	if code != exitStopped {
 		t.Errorf("exit %d, want %d", code, exitStopped)
+	}
+	if src.calls != 0 {
+		t.Errorf("made %d lookups before refusing; want none", src.calls)
+	}
+	if !strings.Contains(errOut, msgNoWrites) {
+		t.Errorf("stderr lacks the reason:\n%s", errOut)
+	}
+
+	// The refusal comes before the XML is even opened.
+	cfg := c.config()
+	cfg.xmlPath = filepath.Join(c.music, "no-such.xml")
+	if code, _, errOut := run(t, cfg, src, ""); code != exitStopped || !strings.Contains(errOut, msgNoWrites) {
+		t.Errorf("exit %d, stderr %q", code, errOut)
+	}
+}
+
+// oneLine reports whether s is a single line that mentions want.
+func oneLine(s, want string) bool {
+	return strings.Contains(s, want) && strings.Count(s, "\n") == 1 && strings.HasSuffix(s, "\n")
+}
+
+func TestAnInterruptedRunShowsWhatItHasAndSaysSo(t *testing.T) {
+	c, src := newCollection(t)
+	cfg := c.config()
+	cfg.dryRun = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src.before = func(q Query) {
+		if q.Artist == mediumArtist { // the second lookup
+			cancel()
+		}
+	}
+	src.failing = map[Query]error{{Artist: mediumArtist, Title: "Medium Track"}: context.Canceled}
+	var o, e bytes.Buffer
+	code := execute(ctx, cfg, src, &o, &e, strings.NewReader(""))
+	if code != exitStopped {
+		t.Errorf("exit %d, want %d", code, exitStopped)
+	}
+	if !strings.Contains(o.String(), "Deep House") {
+		t.Errorf("the plan so far was not shown:\n%s", o.String())
+	}
+	if !oneLine(e.String(), msgInterrupted) {
+		t.Errorf("stderr = %q", e.String())
+	}
+}
+
+func TestACacheWriteFailureStopsTheRun(t *testing.T) {
+	c, src := newCollection(t)
+	cfg := c.config()
+	cfg.dryRun = true
+	src.failing = map[Query]error{{Artist: mediumArtist, Title: "Medium Track"}: fmt.Errorf("%w: disk full", ErrCacheWrite)}
+	code, out, errOut := run(t, cfg, src, "")
+	if code != exitStopped {
+		t.Errorf("exit %d, want %d", code, exitStopped)
+	}
+	if !strings.Contains(out, "Deep House") {
+		t.Errorf("the plan so far was not shown:\n%s", out)
+	}
+	if !oneLine(errOut, ErrCacheWrite.Error()) {
+		t.Errorf("stderr = %q", errOut)
+	}
+}
+
+func TestRepeatedLookupFailuresStopTheRun(t *testing.T) {
+	root := t.TempDir()
+	music := filepath.Join(root, "music")
+	if err := os.Mkdir(music, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	total := 2 * maxConsecutiveFailures
+	doc := `<DJ_PLAYLISTS><COLLECTION>`
+	for i := 0; i < total; i++ {
+		path := filepath.Join(music, fmt.Sprintf("%02d.mp3", i))
+		writeMP3(t, path, testArtist, fmt.Sprintf("%s %02d", testTitle, i), Fields{})
+		doc += trackXML(fmt.Sprint(i), path, "", "", 0)
+	}
+	doc += `</COLLECTION></DJ_PLAYLISTS>`
+	xml := filepath.Join(root, "rekordbox.xml")
+	if err := os.WriteFile(xml, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := &fakeSource{err: errors.New("network down")}
+	code, out, errOut := run(t, config{xmlPath: xml, musicDir: music, dryRun: true}, src, "")
+	if code != exitStopped {
+		t.Errorf("exit %d, want %d", code, exitStopped)
+	}
+	if src.calls != maxConsecutiveFailures {
+		t.Errorf("made %d lookups, want to stop after %d", src.calls, maxConsecutiveFailures)
+	}
+	if !strings.Contains(out, ReasonLookupFailed) {
+		t.Errorf("the failures so far were not shown:\n%s", out)
+	}
+	if !oneLine(errOut, ErrTooManyFailures.Error()) {
+		t.Errorf("stderr = %q", errOut)
 	}
 }
 

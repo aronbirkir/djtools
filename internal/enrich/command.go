@@ -68,7 +68,7 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
 		return exitStopped
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := interruptContext(context.Background())
 	defer stop()
 
 	src := &Cached{Inner: NewDiscogs(token, ""), Cache: cache, SaveEvery: saveEvery}
@@ -82,11 +82,34 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	return code
 }
 
+// What execute tells the user when it stops early.
+const (
+	msgInterrupted = "interrupted; the lookups so far are saved"
+	msgNoWrites    = "writing tags is not available yet; re-run with --dry-run"
+)
+
+// interruptContext returns a context that is cancelled by the first Ctrl-C.
+// It then stops listening, so that a second Ctrl-C gets the default behaviour
+// and kills a run that is slow to wind down.
+func interruptContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ctx, stop
+}
+
 // execute is Run after flags and credentials: it takes the source as a
 // parameter so tests can supply a fake.
 func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writer, stdin io.Reader) int {
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		return exitStopped
+	}
+	// Refuse before any work: a full lookup run takes about an hour.
+	if !cfg.dryRun {
+		fmt.Fprintf(stderr, "dj enrich: %s\n", msgNoWrites)
 		return exitStopped
 	}
 	f, err := os.Open(cfg.xmlPath)
@@ -119,20 +142,28 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 		fmt.Fprintf(stderr, "  %d/%d looked up\n", done, total)
 	})
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			fmt.Fprintln(stderr, "dj enrich: interrupted; the lookups so far are saved")
-			return exitStopped
+		// A run that stops early still shows what it found.
+		if plan != nil && len(plan.Entries)+len(plan.Skipped)+len(plan.Failed) > 0 {
+			if err := Summary(stdout, plan); err != nil {
+				return fail(err)
+			}
 		}
-		return fail(err)
+		switch {
+		case errors.Is(err, context.Canceled):
+			fmt.Fprintf(stderr, "dj enrich: %s\n", msgInterrupted)
+		case errors.Is(err, ErrTooManyFailures):
+			fmt.Fprintf(stderr, "dj enrich: stopped: %v; the lookups so far are saved, re-run to retry the failures\n", err)
+		case errors.Is(err, ErrCacheWrite):
+			fmt.Fprintf(stderr, "dj enrich: stopped: %v; further lookups could not be saved\n", err)
+		default:
+			return fail(err)
+		}
+		return exitStopped
 	}
 	if err := Summary(stdout, plan); err != nil {
 		return fail(err)
 	}
 
-	if !cfg.dryRun {
-		fmt.Fprintln(stderr, "dj enrich: writing tags is not available yet; re-run with --dry-run")
-		return exitStopped
-	}
 	fmt.Fprintln(stdout, "\nThis was a dry run. No tags were changed.")
 	if len(plan.Failed) > 0 {
 		return exitPartial
