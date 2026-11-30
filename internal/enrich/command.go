@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/aronbirkir/djtools/internal/rekordbox"
 )
@@ -31,6 +33,7 @@ const cacheFileName = "enrich-cache.json"
 // Flag names that tests and messages refer to.
 const (
 	flagMusicBrainz = "musicbrainz"
+	flagVerbose     = "verbose"
 )
 
 type config struct {
@@ -39,6 +42,7 @@ type config struct {
 	limit                     int
 	dryRun, yes               bool
 	musicBrainz               bool // ask MusicBrainz too
+	verbose                   bool // a progress line for every track
 }
 
 // parseFlags reads the command line. When ok is false the run ends here with
@@ -53,6 +57,7 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 	fs.BoolVar(&cfg.dryRun, "dry-run", false, "show the plan, change nothing")
 	fs.BoolVar(&cfg.yes, "yes", false, "skip the confirmation prompt")
 	fs.BoolVar(&cfg.musicBrainz, flagMusicBrainz, false, "also ask MusicBrainz when Discogs has no usable match; it currently supplies only a year and can be slow")
+	fs.BoolVar(&cfg.verbose, flagVerbose, false, "print a progress line for every track, not only for those that are looked up")
 	fs.StringVar(&cfg.cache, "cache", "", "lookup cache `file` (default "+cacheFileName+" next to the --xml file)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dj enrich [flags]")
@@ -152,6 +157,100 @@ const (
 	msgRetriedNextRun = "nothing was cached for the tracks it would have answered; they will be retried on the next run"
 )
 
+// Progress goes to stderr, each line starting with progressIndent; the lines
+// that start "dj enrich:" are the ones that say something went wrong.
+const (
+	progressIndent = "  "
+	// msgPaced opens the note on how fast lookups can go.
+	msgPaced = "lookups are paced"
+	// msgNoLookup follows the number of tracks dealt with without a lookup.
+	msgNoLookup = "needed no lookup"
+)
+
+// Pacing is how far apart a source spaces its requests.
+type Pacing struct {
+	Source   string
+	Interval time.Duration
+}
+
+// paced is a source that spaces its requests, or holds sources that do.
+type paced interface {
+	Pacing() []Pacing
+}
+
+// paceNote is one line on what to expect of the sources src asks, or "" when
+// none of them is paced.
+func paceNote(src Source) string {
+	p, ok := src.(paced)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for _, pace := range p.Pacing() {
+		if pace.Interval > 0 {
+			parts = append(parts, fmt.Sprintf("%s at about one every %v", cell(pace.Source), pace.Interval))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return progressIndent + msgPaced + ": " + strings.Join(parts, ", ") + "; answers already in the cache come at once"
+}
+
+// progressLine is the line for one track: "  12/50  Artist - Title: strong
+// (discogs)". The track and the status come from tags and errors, so both go
+// through cell, and the track is cut like the table's TRACK column.
+func progressLine(p Progress) string {
+	return fmt.Sprintf("%s%d/%d%s%s: %s", progressIndent, p.Done, p.Total, progressIndent,
+		truncate(cell(p.Track), maxTrackWidth), cell(p.Status))
+}
+
+// progressPrinter writes a line for each track as Build reports it. A track
+// that needed no lookup (complete, unreadable, nothing to search for) gets no
+// line of its own unless verbose is set: such tracks pass in an instant and
+// would bury the lookups. They are counted instead, and the count is added to
+// the next line printed, so a jump in the numbers explains itself.
+type progressPrinter struct {
+	w        io.Writer
+	verbose  bool
+	noLookup int      // tracks so far that needed no lookup
+	said     int      // noLookup as it was last printed
+	last     Progress // the latest track reported
+}
+
+func (pp *progressPrinter) track(p Progress) {
+	pp.last = p
+	if !p.LookedUp {
+		pp.noLookup++
+		if !pp.verbose {
+			return
+		}
+	}
+	line := progressLine(p)
+	if note := pp.countNote(); note != "" {
+		line += progressIndent + note
+	}
+	fmt.Fprintln(pp.w, line)
+}
+
+// countNote is the count of tracks that needed no lookup, when it has grown
+// since it was last printed and those tracks had no lines of their own.
+func (pp *progressPrinter) countNote() string {
+	if pp.verbose || pp.noLookup == pp.said {
+		return ""
+	}
+	pp.said = pp.noLookup
+	return fmt.Sprintf("[%d %s]", pp.noLookup, msgNoLookup)
+}
+
+// finish prints the count once more when the run ended on tracks that needed
+// no lookup, so the last line reaches the last track.
+func (pp *progressPrinter) finish() {
+	if note := pp.countNote(); note != "" {
+		fmt.Fprintf(pp.w, "%s%d/%d%s%s\n", progressIndent, pp.last.Done, pp.last.Total, progressIndent, note)
+	}
+}
+
 // switcher is a source that may stop asking some of its sources during a run,
 // as a Fallback does.
 type switcher interface {
@@ -229,9 +328,12 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 	if sw != nil {
 		sw.OnSwitchOff(func(off SwitchOff) { reportSwitchOff(stderr, off) })
 	}
-	plan, err := Build(ctx, tracks, src, func(done, total int) {
-		fmt.Fprintf(stderr, "  %d/%d looked up\n", done, total)
-	})
+	if note := paceNote(src); note != "" && len(tracks) > 0 {
+		fmt.Fprintln(stderr, note)
+	}
+	printer := &progressPrinter{w: stderr, verbose: cfg.verbose}
+	plan, err := Build(ctx, tracks, src, printer.track)
+	printer.finish()
 	if err != nil {
 		// A run that stops early still shows what it found.
 		if plan != nil && len(plan.Entries)+len(plan.Skipped)+len(plan.Failed)+plan.Unchanged > 0 {

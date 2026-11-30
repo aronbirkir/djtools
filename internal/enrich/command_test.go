@@ -131,9 +131,35 @@ func TestWithoutDryRunTheTagWritingIsNotAvailableYet(t *testing.T) {
 	}
 }
 
-// oneLine reports whether s is a single line that mentions want.
+// messages is the lines of stderr that are not progress: the ones that say
+// something went wrong.
+func messages(stderr string) []string {
+	var lines []string
+	for _, line := range strings.Split(strings.TrimSuffix(stderr, "\n"), "\n") {
+		if line != "" && !strings.HasPrefix(line, progressIndent) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// progressLines is the lines of stderr that report a track: "  2/3  ...".
+func progressLines(stderr string) []string {
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		rest, ok := strings.CutPrefix(line, progressIndent)
+		if ok && rest != "" && rest[0] >= '0' && rest[0] <= '9' {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// oneLine reports whether stderr s holds, progress aside, a single line, and
+// that line mentions want.
 func oneLine(s, want string) bool {
-	return strings.Contains(s, want) && strings.Count(s, "\n") == 1 && strings.HasSuffix(s, "\n")
+	m := messages(s)
+	return len(m) == 1 && strings.Contains(m[0], want) && strings.HasSuffix(s, "\n")
 }
 
 func TestAnInterruptedRunShowsWhatItHasAndSaysSo(t *testing.T) {
@@ -915,5 +941,195 @@ func TestRunAsksDiscogsThenMusicBrainzEachThroughTheCacheWhenAsked(t *testing.T)
 	}
 	if strings.Contains(chain.Name(), testToken) {
 		t.Error("the chain's name carries the token")
+	}
+}
+
+// progressCollection is newCollection with all three tracks selected: the
+// complete file's library entry lacks its values, so the file is read (and
+// found complete) between the two that are looked up.
+func progressCollection(t *testing.T) (config, *fakeSource) {
+	t.Helper()
+	c, src := newCollection(t)
+	doc := `<DJ_PLAYLISTS><COLLECTION Entries="3">` +
+		trackXML("1", c.strong, GenericGenres[0], "", 0) +
+		trackXML("3", c.complete, "", "", 0) +
+		trackXML("2", c.medium, "", "", 0) +
+		`</COLLECTION></DJ_PLAYLISTS>`
+	if err := os.WriteFile(c.xml, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// As a real source's candidates do, these say where they are from.
+	for _, cands := range src.results {
+		for i := range cands {
+			cands[i].Source = SourceDiscogs
+		}
+	}
+	cfg := c.config()
+	cfg.dryRun = true
+	return cfg, src
+}
+
+// One line on stderr for each track looked up, as it happens: the count, the
+// track, and what came of it. Tracks that needed no lookup are only counted.
+func TestProgressIsOneLineForEachTrackLookedUp(t *testing.T) {
+	cfg, src := progressCollection(t)
+	code, out, errOut := run(t, cfg, src, "")
+	if code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	lines := progressLines(errOut)
+	if len(lines) != 2 {
+		t.Fatalf("%d progress lines, want one for each of the 2 tracks looked up:\n%s", len(lines), errOut)
+	}
+	for i, want := range [][]string{
+		{progressIndent + "1/3", strongArtist + trackSeparator + "Strong Track", BandStrong.String(), SourceDiscogs},
+		{progressIndent + "3/3", mediumArtist + trackSeparator + "Medium Track", BandMedium.String(), SourceDiscogs},
+	} {
+		at := 0
+		for _, part := range want {
+			next := strings.Index(lines[i][at:], part)
+			if next < 0 {
+				t.Errorf("line %d = %q; want it to hold %q, in that order", i, lines[i], want)
+				break
+			}
+			at += next + len(part)
+		}
+	}
+	// The count jumps from 1 to 3; the line after the jump says why.
+	if strings.Contains(lines[0], msgNoLookup) || !strings.Contains(lines[1], "1 "+msgNoLookup) {
+		t.Errorf("want only the second line to say that 1 track %s:\n%s", msgNoLookup, errOut)
+	}
+	if strings.Contains(errOut, StatusComplete) {
+		t.Errorf("a track that needed no lookup got a line of its own:\n%s", errOut)
+	}
+	if len(messages(errOut)) != 0 {
+		t.Errorf("stderr holds more than progress: %q", messages(errOut))
+	}
+
+	// --verbose gives every track its line, and stdout is the same either way:
+	// the table and the totals, with no progress in them.
+	cfg.verbose = true
+	code, verboseOut, errOut := run(t, cfg, src, "")
+	if code != exitOK {
+		t.Fatalf("--%s: exit %d: %s", flagVerbose, code, errOut)
+	}
+	lines = progressLines(errOut)
+	if len(lines) != 3 || !strings.Contains(lines[1], progressIndent+"2/3") || !strings.Contains(lines[1], StatusComplete) {
+		t.Errorf("--%s: want 3 progress lines, the second for the complete track:\n%s", flagVerbose, errOut)
+	}
+	if strings.Contains(errOut, msgNoLookup) {
+		t.Errorf("--%s: every track has its line, so there is nothing to count:\n%s", flagVerbose, errOut)
+	}
+	if verboseOut != out {
+		t.Errorf("stdout differs with --%s:\n%s\nwithout:\n%s", flagVerbose, verboseOut, out)
+	}
+	if len(progressLines(out)) != 0 || strings.Contains(out, msgPaced) || strings.Contains(out, msgNoLookup) {
+		t.Errorf("stdout carries progress:\n%s", out)
+	}
+	var plan bytes.Buffer
+	if err := Summary(&plan, &Plan{Unchanged: 1}); err != nil {
+		t.Fatal(err)
+	}
+	totals := strings.SplitN(strings.TrimSpace(plan.String()), ", ", 3)[2]
+	if !strings.HasPrefix(out, "3 tracks to look up\n") || !strings.Contains(out, totals) {
+		t.Errorf("stdout lacks its first line or the totals %q:\n%s", totals, out)
+	}
+}
+
+// When the run ends on tracks that needed no lookup, one last line brings the
+// count to the end.
+func TestProgressEndsWithTheCountOfTracksThatNeededNoLookup(t *testing.T) {
+	c, src := newCollection(t)
+	doc := `<DJ_PLAYLISTS><COLLECTION Entries="2">` +
+		trackXML("1", c.strong, GenericGenres[0], "", 0) +
+		trackXML("3", c.complete, "", "", 0) +
+		`</COLLECTION></DJ_PLAYLISTS>`
+	if err := os.WriteFile(c.xml, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := c.config()
+	cfg.dryRun = true
+	_, _, errOut := run(t, cfg, src, "")
+	lines := progressLines(errOut)
+	if len(lines) != 2 || !strings.HasPrefix(lines[1], progressIndent+"2/2") || !strings.Contains(lines[1], "1 "+msgNoLookup) {
+		t.Errorf("want a last line %s2/2 saying 1 %s:\n%s", progressIndent, msgNoLookup, errOut)
+	}
+}
+
+func TestTheVerboseFlagIsOffByDefault(t *testing.T) {
+	var e bytes.Buffer
+	if cfg, _, ok := parseFlags(nil, &e); !ok || cfg.verbose {
+		t.Errorf("without the flag: ok %v, verbose %v; want it off", ok, cfg.verbose)
+	}
+	if cfg, _, ok := parseFlags([]string{"--" + flagVerbose}, &e); !ok || !cfg.verbose {
+		t.Errorf("with --%s: ok %v, verbose %v; want it on (stderr %q)", flagVerbose, ok, cfg.verbose, e.String())
+	}
+}
+
+// What a tag or an error holds must not break the line or run on for ever.
+func TestAProgressLineIsSafeToPrintAndItsTrackIsCut(t *testing.T) {
+	long := strings.Repeat("long title ", maxTrackWidth)
+	line := progressLine(Progress{Done: 12, Total: 50, Track: "Art\x1b[31mist" + trackSeparator + long, Status: ReasonLookupFailed + ": a\nb\tc", LookedUp: true})
+	if strings.ContainsFunc(line, unicode.IsControl) {
+		t.Errorf("the line carries control characters: %q", line)
+	}
+	rest, ok := strings.CutPrefix(line, progressIndent+"12/50"+progressIndent)
+	track, status, found := strings.Cut(rest, ellipsis+": ")
+	if !ok || !found || len([]rune(track))+1 != maxTrackWidth || !strings.HasPrefix(status, ReasonLookupFailed) {
+		t.Errorf("line = %q; want the count, the track cut to %d characters ending in %s, then the status", line, maxTrackWidth, ellipsis)
+	}
+}
+
+// Before the first lookup the owner is told how fast it can go, for the
+// sources this run asks and no others.
+func TestThePaceNoteNamesTheSourcesInUseAndTheirIntervals(t *testing.T) {
+	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
+	alone := paceNote(realSources(testToken, cache, false))
+	both := paceNote(realSources(testToken, cache, true))
+	for _, want := range []string{msgPaced, SourceDiscogs, discogsInterval.String()} {
+		if !strings.Contains(alone, want) || !strings.Contains(both, want) {
+			t.Errorf("want %q in both notes:\n%s\n%s", want, alone, both)
+		}
+	}
+	if strings.Contains(alone, SourceMusicBrainz) {
+		t.Errorf("the note names a source that is not asked: %q", alone)
+	}
+	// After Discogs's part, MusicBrainz's own.
+	_, rest, _ := strings.Cut(both, SourceDiscogs)
+	if _, after, found := strings.Cut(rest, SourceMusicBrainz); !found || !strings.Contains(after, mbInterval.String()) {
+		t.Errorf("the note for both sources lacks %s and its interval %v: %q", SourceMusicBrainz, mbInterval, both)
+	}
+	for _, note := range []string{alone, both} {
+		if strings.Contains(note, testToken) || strings.Contains(note, "\n") || !strings.HasPrefix(note, progressIndent) {
+			t.Errorf("note = %q; want one indented line without the token", note)
+		}
+	}
+	// A source that is not paced gets no note.
+	if note := paceNote(&fakeSource{}); note != "" {
+		t.Errorf("an unpaced source got the note %q", note)
+	}
+}
+
+// The real Discogs source, paced as in a real run but with its waits recorded
+// instead of slept: the note comes first on stderr, and nowhere on stdout.
+func TestThePaceNoteComesBeforeTheFirstLookup(t *testing.T) {
+	c, _ := newCollection(t)
+	discogs, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"results":[]}`))
+	})
+	discogs.Interval = discogsInterval
+	cfg := c.config()
+	cfg.dryRun = true
+	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
+	code, out, errOut := run(t, cfg, lookupSource(discogs, nil, cache), "")
+	if code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	first, _, _ := strings.Cut(errOut, "\n")
+	if !strings.Contains(first, msgPaced) || !strings.Contains(first, discogsInterval.String()) || len(progressLines(errOut)) != 2 {
+		t.Errorf("stderr = %q; want the pace note first, then the 2 tracks", errOut)
+	}
+	if strings.Contains(out, msgPaced) || strings.Contains(errOut, testToken) {
+		t.Errorf("the note is on stdout, or stderr carries the token:\n%s\n%s", out, errOut)
 	}
 }

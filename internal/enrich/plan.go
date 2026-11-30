@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,8 +32,26 @@ const maxConsecutiveFailures = 5
 // failed in a row.
 var ErrTooManyFailures = errors.New("too many lookups failed in a row")
 
-// progressEvery is how many tracks pass between progress callbacks.
-const progressEvery = 10
+// StatusComplete is the status of a track that needs nothing.
+const StatusComplete = "already complete"
+
+// trackSeparator sits between the artist and the title where a track is named.
+const trackSeparator = " - "
+
+// Progress is one track that Build has dealt with.
+type Progress struct {
+	Done, Total int // Done counts this track
+	// Track names it: "Artist - Title" as searched for, or the file's name
+	// when there is nothing to search for.
+	Track string
+	// Status says what came of it: the band and source of a match
+	// ("strong (discogs)"), StatusComplete, or the reason it was skipped or
+	// failed, as the plan records it.
+	Status string
+	// LookedUp is false for a track that was dealt with without asking a
+	// source: complete, unreadable, or with nothing to search for.
+	LookedUp bool
+}
 
 // Entry is one file's proposed change.
 type Entry struct {
@@ -55,7 +74,9 @@ type Plan struct {
 }
 
 // Build looks every track up and works out what would change. It never writes.
-// progress, when non-nil, is called every progressEvery tracks.
+// progress, when non-nil, is called once for each track as soon as it has been
+// dealt with, in order. A track the run stops on is reported only when it went
+// into the plan.
 //
 // Most lookup errors are recorded in Failed and the run moves on. It stops
 // early, returning the plan so far together with the error, when carrying on is
@@ -65,7 +86,7 @@ type Plan struct {
 // a row failed (ErrTooManyFailures). A cache hit is a success and ends such a
 // row. When the
 // source rejects the credentials it returns ErrUnauthorized and no plan.
-func Build(ctx context.Context, tracks []Track, src Source, progress func(done, total int)) (*Plan, error) {
+func Build(ctx context.Context, tracks []Track, src Source, progress func(Progress)) (*Plan, error) {
 	p := &Plan{}
 	defer p.sort() // on every way out, so a partial plan is ordered too
 	failedInARow := 0
@@ -73,27 +94,40 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 		if err := ctx.Err(); err != nil {
 			return p, err
 		}
-		if progress != nil && i > 0 && i%progressEvery == 0 {
-			progress(i, len(tracks))
+		// The file's name, until there is a query to name the track by.
+		name, lookedUp := filepath.Base(t.Path), false
+		report := func(status string) {
+			if progress != nil {
+				progress(Progress{Done: i + 1, Total: len(tracks), Track: name, Status: status, LookedUp: lookedUp})
+			}
+		}
+		skip := func(reason string) {
+			p.Skipped = append(p.Skipped, Skip{t.Path, reason})
+			report(reason)
 		}
 		tags, err := readFile(t.Path)
 		if err != nil {
-			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonUnreadable + ": " + err.Error()})
-			continue
-		}
-		cur := current(tags.Fields, t)
-		if !needsWork(cur) {
-			p.Unchanged++
+			skip(ReasonUnreadable + ": " + err.Error())
 			continue
 		}
 		q := Query{
 			Artist: firstNonEmpty(tags.Artist, clean(t.Artist, false)),
 			Title:  firstNonEmpty(tags.Title, clean(t.Title, false)),
 		}
-		if q.Artist == "" || q.Title == "" {
-			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonNoQuery})
+		if q.Artist != "" && q.Title != "" {
+			name = q.Artist + trackSeparator + q.Title
+		}
+		cur := current(tags.Fields, t)
+		if !needsWork(cur) {
+			p.Unchanged++
+			report(StatusComplete)
 			continue
 		}
+		if q.Artist == "" || q.Title == "" {
+			skip(ReasonNoQuery)
+			continue
+		}
+		lookedUp = true
 		cands, err := src.Lookup(ctx, q)
 		if err != nil {
 			switch {
@@ -104,7 +138,9 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 			case errors.Is(err, ErrCacheWrite):
 				return p, err
 			}
-			p.Failed = append(p.Failed, Skip{t.Path, ReasonLookupFailed + ": " + err.Error()})
+			failed := Skip{t.Path, ReasonLookupFailed + ": " + err.Error()}
+			p.Failed = append(p.Failed, failed)
+			report(failed.Reason)
 			if errors.Is(err, ErrThrottled) {
 				return p, err
 			}
@@ -116,17 +152,16 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 		failedInARow = 0
 		m, ok := Rank(q, cands)
 		if !ok {
-			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonNoResults})
+			skip(ReasonNoResults)
 			continue
 		}
 		if m.Band == BandWeak {
-			p.Skipped = append(p.Skipped, Skip{t.Path,
-				fmt.Sprintf("%s: %.2f (%s)", ReasonWeakMatch, m.Score, whose(m.Candidate))})
+			skip(fmt.Sprintf("%s: %.2f (%s)", ReasonWeakMatch, m.Score, whose(m.Candidate)))
 			continue
 		}
 		add := propose(cur, m.Candidate)
 		if add == (Fields{}) {
-			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonNothingToAdd})
+			skip(ReasonNothingToAdd)
 			continue
 		}
 		p.Entries = append(p.Entries, Entry{
@@ -134,8 +169,18 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 			Old: cur, File: tags.Fields, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source, Matched: m.Candidate.Artist,
 		})
+		report(matchStatus(m))
 	}
 	return p, nil
+}
+
+// matchStatus is the progress status of a match that is used: its band and,
+// when the candidate has one, the source it came from.
+func matchStatus(m Match) string {
+	if m.Candidate.Source == "" {
+		return m.Band.String()
+	}
+	return fmt.Sprintf("%s (%s)", m.Band, m.Candidate.Source)
 }
 
 // whose names a candidate for a skip line: its artist and, when it has one,

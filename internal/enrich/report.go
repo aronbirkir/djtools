@@ -48,7 +48,7 @@ func Summary(w io.Writer, p *Plan) error {
 		}
 		for _, e := range p.Entries {
 			fmt.Fprintf(tw, "%s\t%s %.2f\t%s\t%s\t%s\t%s\t%s\n",
-				truncate(cell(e.Artist+" - "+e.Title), maxTrackWidth), e.Band, e.Score, cell(e.Matched), cell(e.Source),
+				truncate(cell(e.Artist+trackSeparator+e.Title), maxTrackWidth), e.Band, e.Score, cell(e.Matched), cell(e.Source),
 				field(e.Old.Genre, e.File.Genre, e.New.Genre),
 				field(e.Old.Label, e.File.Label, e.New.Label),
 				field(e.Old.Year, e.File.Year, e.New.Year))
@@ -71,8 +71,8 @@ func Summary(w io.Writer, p *Plan) error {
 			medium++
 		}
 	}
-	_, err := fmt.Fprintf(w, "\n%d %s, %d %s, %d skipped, %d lookups failed, %d already complete\n",
-		strong, BandStrong, medium, BandMedium, len(p.Skipped), len(p.Failed), p.Unchanged)
+	_, err := fmt.Fprintf(w, "\n%d %s, %d %s, %d skipped, %d lookups failed, %d %s\n",
+		strong, BandStrong, medium, BandMedium, len(p.Skipped), len(p.Failed), p.Unchanged, StatusComplete)
 	return err
 }
 

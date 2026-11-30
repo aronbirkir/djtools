@@ -129,6 +129,15 @@ type Cached struct {
 
 func (s *Cached) Name() string { return s.Inner.Name() }
 
+// Pacing is the wrapped source's: only what the cache does not hold is asked
+// for, and that is paced as the source paces it.
+func (s *Cached) Pacing() []Pacing {
+	if p, ok := s.Inner.(paced); ok {
+		return p.Pacing()
+	}
+	return nil
+}
+
 func (s *Cached) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	key := cacheKey(s.Inner, q)
 	if cands, ok := s.Cache.Entries[key]; ok {

@@ -68,6 +68,9 @@ func NewMusicBrainz(baseURL string) *MusicBrainz {
 
 func (m *MusicBrainz) Name() string { return SourceMusicBrainz }
 
+// Pacing is how far apart requests are spaced.
+func (m *MusicBrainz) Pacing() []Pacing { return []Pacing{{Source: m.Name(), Interval: m.Interval}} }
+
 func (m *MusicBrainz) CacheVersion() int { return mbCacheVersion }
 
 // Lookup searches for q. With no artist or no title there is nothing to search

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -171,27 +170,121 @@ func TestBuildSkipsUnreadableFiles(t *testing.T) {
 	}
 }
 
-func TestBuildReportsProgress(t *testing.T) {
-	// Three intervals and one track more: a call at every multiple of
-	// progressEvery, none at the start and none in between.
-	const intervals = 3
+// Every track is reported as soon as it is dealt with, with what came of it,
+// so a run that is paced at a second a lookup is never silent for long.
+func TestBuildReportsEveryTrackAsItIsDealtWith(t *testing.T) {
 	dir := t.TempDir()
+	boom := errors.New("network down")
+	src := &fakeSource{results: map[Query][]Candidate{}, failing: map[Query]error{}}
+	type want struct {
+		track, status string // status is a prefix: a reason may carry detail
+		lookedUp      bool
+	}
 	var tracks []Track
-	for i := 0; i <= intervals*progressEvery; i++ {
-		tracks = append(tracks, Track{Path: filepath.Join(dir, "missing.mp3")})
+	var wants []want
+	// add writes a tagged file whose lookup answers cands (or fails with err).
+	add := func(name string, f Fields, cands []Candidate, err error, status string) {
+		q := Query{Artist: testArtist, Title: name}
+		path := filepath.Join(dir, name+".mp3")
+		writeMP3(t, path, q.Artist, q.Title, f)
+		src.results[q], src.failing[q] = cands, err
+		tracks = append(tracks, Track{Path: path})
+		wants = append(wants, want{q.Artist + trackSeparator + q.Title, status, true})
 	}
-	var seen, want []int
-	for n := 1; n <= intervals; n++ {
-		want = append(want, n*progressEvery)
-	}
-	Build(context.Background(), tracks, &fakeSource{}, func(done, total int) {
-		if total != len(tracks) {
-			t.Errorf("total = %d", total)
-		}
-		seen = append(seen, done)
+	strong, medium, weak := strongCandidate(), strongCandidate(), strongCandidate()
+	medium.Artist, weak.Artist = testArtist+" Tribute", "Somebody Else"
+	nothing := Candidate{Source: strong.Source, Artist: testArtist}
+	matched := func(b Band) string { return b.String() + " (" + strong.Source + ")" }
+
+	add("Strong", Fields{}, []Candidate{strong}, nil, matched(BandStrong))
+	// A file that is not there: named by its file name, and not looked up.
+	tracks = append(tracks, Track{Path: filepath.Join(dir, "missing.mp3")})
+	wants = append(wants, want{"missing.mp3", ReasonUnreadable, false})
+	add("Medium", Fields{}, []Candidate{medium}, nil, matched(BandMedium))
+	add("Weak", Fields{}, []Candidate{weak}, nil, ReasonWeakMatch)
+	add("Unknown", Fields{}, nil, nil, ReasonNoResults)
+	add("Nothing New", Fields{}, []Candidate{nothing}, nil, ReasonNothingToAdd)
+	add("Failing", Fields{}, nil, boom, ReasonLookupFailed)
+	add("Complete", Fields{Genre: "Techno", Label: "L", Year: "2000"}, nil, nil, StatusComplete)
+	wants[len(wants)-1].lookedUp = false
+	// Tags with no artist or title, and none in the library either.
+	untagged := filepath.Join(dir, "untagged.mp3")
+	writeMP3(t, untagged, "", "", Fields{})
+	tracks = append(tracks, Track{Path: untagged})
+	wants = append(wants, want{"untagged.mp3", ReasonNoQuery, false})
+
+	var seen []Progress
+	lookupsAtCall := []int{}
+	p, err := Build(context.Background(), tracks, src, func(pr Progress) {
+		seen = append(seen, pr)
+		lookupsAtCall = append(lookupsAtCall, src.calls)
 	})
-	if !reflect.DeepEqual(seen, want) {
-		t.Errorf("progress calls = %v, want %v", seen, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != len(tracks) {
+		t.Fatalf("%d progress calls for %d tracks: %+v", len(seen), len(tracks), seen)
+	}
+	lookups := 0
+	for i, w := range wants {
+		got := seen[i]
+		if got.Done != i+1 || got.Total != len(tracks) {
+			t.Errorf("call %d: %d/%d, want %d/%d", i, got.Done, got.Total, i+1, len(tracks))
+		}
+		if got.Track != w.track || !strings.HasPrefix(got.Status, w.status) || got.LookedUp != w.lookedUp {
+			t.Errorf("call %d: %+v; want track %q, a status starting %q, looked up: %v", i, got, w.track, w.status, w.lookedUp)
+		}
+		if w.lookedUp {
+			lookups++
+		}
+		// Reported after its own lookup and before the next track's.
+		if lookupsAtCall[i] != lookups {
+			t.Errorf("call %d (%s) came after %d lookups, want %d", i, w.track, lookupsAtCall[i], lookups)
+		}
+	}
+	if !strings.Contains(seen[len(seen)-3].Status, boom.Error()) {
+		t.Errorf("the failed lookup's status is %q; want it to say why (%v)", seen[len(seen)-3].Status, boom)
+	}
+	// The statuses are the plan's own words, not a second set.
+	if len(p.Entries) != 2 || len(p.Skipped) != 5 || len(p.Failed) != 1 || p.Unchanged != 1 {
+		t.Errorf("the plan is not what the statuses describe: %+v", p)
+	}
+}
+
+// A track the run stops on is reported when it went into the plan (a throttled
+// lookup is listed as failed) and not when it was left undone (an interrupt).
+func TestBuildReportsATrackTheRunStopsOnOnlyWhenItIsInThePlan(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want int
+	}{
+		"throttled":   {fmt.Errorf("%s: %w", SourceDiscogs, ErrThrottled), 2},
+		"cancelled":   {context.Canceled, 1},
+		"cache write": {fmt.Errorf("%w: disk full", ErrCacheWrite), 1},
+	} {
+		tracks, queries := numbered(t, 3)
+		src := &fakeSource{
+			results: map[Query][]Candidate{queries[0]: {strongCandidate()}},
+			failing: map[Query]error{queries[1]: tc.err},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if errors.Is(tc.err, context.Canceled) {
+			src.before = func(q Query) {
+				if q == queries[1] {
+					cancel()
+				}
+			}
+		}
+		var seen []Progress
+		p, err := Build(ctx, tracks, src, func(pr Progress) { seen = append(seen, pr) })
+		cancel()
+		if !errors.Is(err, tc.err) {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+		if len(seen) != tc.want || len(seen) != len(p.Entries)+len(p.Failed) {
+			t.Errorf("%s: %d progress calls, want %d, one for each track in the plan (%d entries, %d failed)",
+				name, len(seen), tc.want, len(p.Entries), len(p.Failed))
+		}
 	}
 }
 
@@ -480,17 +573,5 @@ func TestBuildReturnsThePartialPlanWhenCancelled(t *testing.T) {
 		if p == nil || len(p.Entries) != 1 || len(p.Failed) != 0 {
 			t.Errorf("%s: want the partial plan with the first track's entry, got %+v", name, p)
 		}
-	}
-}
-
-// tuningRun is the size of the first real run (dj enrich --dry-run --limit 50).
-const tuningRun = 50
-
-func TestBuildReportsProgressDuringTheTuningRun(t *testing.T) {
-	calls := 0
-	// Tracks with no file are skipped as unreadable, but still counted.
-	Build(context.Background(), make([]Track, tuningRun), &fakeSource{}, func(done, total int) { calls++ })
-	if calls == 0 {
-		t.Errorf("a run of %d tracks reported no progress (progressEvery = %d)", tuningRun, progressEvery)
 	}
 }

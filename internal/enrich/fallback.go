@@ -78,6 +78,17 @@ func (f *Fallback) Name() string {
 	return strings.Join(names, fallbackNameSeparator)
 }
 
+// Pacing is that of every source in the chain that is paced, in chain order.
+func (f *Fallback) Pacing() []Pacing {
+	var all []Pacing
+	for _, s := range f.Sources {
+		if p, ok := s.(paced); ok {
+			all = append(all, p.Pacing()...)
+		}
+	}
+	return all
+}
+
 // SwitchedOff lists, in chain order, the sources this Fallback stopped asking.
 func (f *Fallback) SwitchedOff() []SwitchOff {
 	var off []SwitchOff

@@ -53,6 +53,9 @@ func NewDiscogs(token, baseURL string) *Discogs {
 
 func (d *Discogs) Name() string { return SourceDiscogs }
 
+// Pacing is how far apart requests are spaced.
+func (d *Discogs) Pacing() []Pacing { return []Pacing{{Source: d.Name(), Interval: d.Interval}} }
+
 func (d *Discogs) CacheVersion() int { return discogsCacheVersion }
 
 // Lookup searches for q. With no artist or no title there is nothing to search
