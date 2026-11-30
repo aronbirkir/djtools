@@ -72,6 +72,7 @@ const popularityShare = 0.10
 // source order. With no release title and no Popularity anywhere (MusicBrainz
 // has neither) that is the earliest known year, then source order.
 func Rank(q Query, cands []Candidate) (Match, bool) {
+	q.Title = trackTitle(q)
 	var tied []Candidate
 	best := 0.0
 	for _, c := range cands {
@@ -166,11 +167,40 @@ func versionBrackets(title string) []string {
 // of that version will do (isVersion): the single "Hymn For The Weekend" is
 // not the track "Hymn for the Weekend (Seeb Remix)", though it may well hold
 // it; its values are the original's.
+//
+// The title is read without the brackets that only name its artists (see
+// trackTitle).
 func isTrack(q Query, c Candidate) bool {
-	if isVersionTitle(q.Title) {
-		return isVersion(q.Title, c)
+	title := trackTitle(q)
+	if isVersionTitle(title) {
+		return isVersion(title, c)
 	}
-	return isSingle(q.Title, c)
+	return isSingle(title, c)
+}
+
+// trackTitle is q's title without the brackets that only repeat its artists:
+// every word of the bracket, artistStopWords aside, is a word of the artist.
+// "This Girl (Kungs vs Cookin' On 3 Burners)" by "Kungs & Cookin' On 3
+// Burners" is "This Girl": the bracket names nobody new and no other version.
+// "(Kungs Remix)" stays. A title that would be left empty is returned as it is.
+func trackTitle(q Query) string {
+	artist := artistWords(q.Artist)
+	out := bracketed.ReplaceAllStringFunc(q.Title, func(b string) string {
+		inner := artistWords(b[1 : len(b)-1])
+		if len(inner) == 0 {
+			return b
+		}
+		for w := range inner {
+			if !artist[w] {
+				return b
+			}
+		}
+		return " "
+	})
+	if out == q.Title || strings.TrimSpace(out) == "" {
+		return q.Title
+	}
+	return tidy(out)
 }
 
 // releaseTrackSeparator is what Discogs puts between the tracks of a single
@@ -193,14 +223,20 @@ func isSingle(title string, c Candidate) bool {
 	return false
 }
 
-// releaseParts is the titles of the tracks a release names, split on
-// releaseTrackSeparator: one for a release with no separator, none for an
-// empty release.
+// releaseParts is the titles a release may be naming: none for an empty
+// release, the release for one with no releaseTrackSeparator. With a separator
+// it is each part, a track of a single that names several, and then the
+// release whole: "One Day / Reckoning Song (Wankelmut Remix)" is one track
+// whose title holds the separator.
 func releaseParts(release string) []string {
 	if strings.TrimSpace(release) == "" {
 		return nil
 	}
-	return strings.Split(release, releaseTrackSeparator)
+	parts := strings.Split(release, releaseTrackSeparator)
+	if len(parts) > 1 {
+		parts = append(parts, release)
+	}
+	return parts
 }
 
 // isVersion reports whether c is filed under title with its version kept: the
@@ -231,9 +267,18 @@ func versionWords(title string) map[string]bool {
 	})
 	set := map[string]bool{}
 	for _, w := range words(kept, false, false) {
+		if full, ok := versionAbbreviations[w]; ok {
+			w = full
+		}
 		set[w] = true
 	}
 	return set
+}
+
+// versionAbbreviations are the short forms releases use in a version bracket,
+// with the word they stand for: "(Wankelmut RMX)" is "(Wankelmut Remix)".
+var versionAbbreviations = map[string]string{
+	"rmx": "remix",
 }
 
 // bandFor maps a score to its band; a score exactly on a threshold counts as

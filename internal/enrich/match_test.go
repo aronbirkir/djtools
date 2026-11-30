@@ -558,3 +558,57 @@ func TestRankPrefersTheReleaseThatIsTheTrack(t *testing.T) {
 		t.Errorf("picked %+v, want the better score %+v", m.Candidate, album)
 	}
 }
+
+// A bracket that only repeats the track's artists names no other version:
+// "This Girl (Kungs vs Cookin' On 3 Burners)" is the single "This Girl". A
+// bracket with any other word in it still does.
+func TestABracketNamingTheArtistsIsNotAVersion(t *testing.T) {
+	kungs := "Kungs & Cookin' On 3 Burners"
+	tests := []struct {
+		name, artist, title, release string
+		want                         bool
+	}{
+		{"the artists", kungs, "This Girl (Kungs vs Cookin' On 3 Burners) [Extended]", "This Girl", true},
+		{"one of the artists", kungs, "This Girl (Kungs)", "This Girl", true},
+		{"the artist's own remix", "Avicii", "Levels (Avicii Remix)", "Levels", false},
+		{"somebody else", kungs, "This Girl (Seeb)", "This Girl", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			q := Query{Artist: tc.artist, Title: tc.title}
+			c := Candidate{Artist: tc.artist, Release: tc.release}
+			if got := isTrack(q, c); got != tc.want {
+				t.Errorf("isTrack(%q by %q, release %q) = %v, want %v", tc.title, tc.artist, tc.release, got, tc.want)
+			}
+			if m, ok := Rank(q, []Candidate{c}); !ok || m.OtherVersion == tc.want {
+				t.Errorf("Rank(%q by %q).OtherVersion = %v, want %v", tc.title, tc.artist, m.OtherVersion, !tc.want)
+			}
+		})
+	}
+}
+
+// A release whose one title holds the separator ("One Day / Reckoning Song
+// (Wankelmut Remix)") is compared whole as well as part by part, and "RMX" is
+// read as "Remix".
+func TestIsTrackReadsAReleaseWithASeparatorWholeToo(t *testing.T) {
+	join := func(parts ...string) string { return strings.Join(parts, releaseTrackSeparator) }
+	title := "One Day Reckoning Song (Wankelmut Remix) (Club Mix)"
+	tests := []struct {
+		name, title, release string
+		want                 bool
+	}{
+		{"whole, version in the last part", title, join("One Day", "Reckoning Song (Wankelmut Remix)"), true},
+		{"whole, parts the other way round, RMX", title, join("Reckoning Song", "One Day (Wankelmut RMX)"), true},
+		{"whole, without the version", title, join("One Day", "Reckoning Song"), false},
+		{"plain title, whole", "One Day Reckoning Song", join("One Day", "Reckoning Song"), true},
+		{"plain title, whole is a remix", "One Day Reckoning Song", join("One Day", "Reckoning Song (Wankelmut Remix)"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Candidate{Artist: "A", Release: tc.release}
+			if got := isTrack(Query{Artist: "A", Title: tc.title}, c); got != tc.want {
+				t.Errorf("isTrack(%q, release %q) = %v, want %v", tc.title, tc.release, got, tc.want)
+			}
+		})
+	}
+}

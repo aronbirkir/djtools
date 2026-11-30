@@ -281,7 +281,7 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 		}
 		if m.OtherVersion {
 			skip(ReasonOtherVersion + ": " + fmt.Sprintf(otherVersionDetail,
-				releaseName(m.Candidate), strings.Join(versionBrackets(q.Title), " ")))
+				releaseName(m.Candidate), strings.Join(versionBrackets(trackTitle(q)), " ")))
 			continue
 		}
 		var notes []string
