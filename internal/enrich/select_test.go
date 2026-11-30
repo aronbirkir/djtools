@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/aronbirkir/djtools/internal/rekordbox"
@@ -44,7 +45,7 @@ func TestSelect(t *testing.T) {
 		return true
 	}
 
-	got := Select(c, music, rekordbox.HostPOSIX, "")
+	got := Select(c, music, rekordbox.HostPOSIX, "", AllFields())
 	if want := []string{"1", "3", "4", "9", "11"}; !equal(ids(got), want) {
 		t.Errorf("Select = %v, want %v", ids(got), want)
 	}
@@ -61,11 +62,11 @@ func TestSelect(t *testing.T) {
 		t.Errorf("track carries genre %q label %q year %d, want %q %q %d",
 			got[0].Genre, got[0].Label, got[0].Year, src.Genre, src.Label, src.Year)
 	}
-	got = Select(c, music, rekordbox.HostPOSIX, "/music/b")
+	got = Select(c, music, rekordbox.HostPOSIX, "/music/b", AllFields())
 	if want := []string{"3", "4", "11"}; !equal(ids(got), want) {
 		t.Errorf("Select with folder = %v, want %v", ids(got), want)
 	}
-	got = Select(c, music, rekordbox.HostPOSIX, "/music/B")
+	got = Select(c, music, rekordbox.HostPOSIX, "/music/B", AllFields())
 	if want := []string{"3", "4", "11"}; !equal(ids(got), want) {
 		t.Errorf("folder match must ignore case, got %v, want %v", ids(got), want)
 	}
@@ -106,6 +107,38 @@ func TestRelativeTo(t *testing.T) {
 	} {
 		if got := relativeTo(tc.path, tc.dir); got != tc.want {
 			t.Errorf("relativeTo(%q, %q) = %q, want %q", tc.path, tc.dir, got, tc.want)
+		}
+	}
+}
+
+// Each chosen field selects the tracks that lack it by the XML, and no others.
+func TestSelectLooksOnlyAtTheChosenFields(t *testing.T) {
+	const music = "/music"
+	loc := func(name string) string { return "file://localhost/music/" + name + ".mp3" }
+	c := &rekordbox.Collection{Tracks: []rekordbox.Track{
+		{TrackID: "generic", Location: loc("1"), Genre: GenericGenres[0], Label: "L", Year: 2001},
+		{TrackID: "no label", Location: loc("2"), Genre: "Deep House", Year: 2001},
+		{TrackID: "no year", Location: loc("3"), Genre: "Deep House", Label: "L"},
+		{TrackID: "generic, no label", Location: loc("4"), Genre: GenericGenres[1], Year: 2001},
+		{TrackID: "complete", Location: loc("5"), Genre: "Deep House", Label: "L", Year: 2001},
+		{TrackID: "nothing", Location: loc("6")},
+	}}
+	for _, tc := range []struct {
+		fields FieldSet
+		want   []string
+	}{
+		{FieldSet{Genre: true}, []string{"generic", "generic, no label", "nothing"}},
+		{FieldSet{Label: true}, []string{"no label", "generic, no label", "nothing"}},
+		{FieldSet{Year: true}, []string{"no year", "nothing"}},
+		{FieldSet{Genre: true, Label: true}, []string{"generic", "no label", "generic, no label", "nothing"}},
+		{AllFields(), []string{"generic", "no label", "no year", "generic, no label", "nothing"}},
+	} {
+		var got []string
+		for _, track := range Select(c, music, rekordbox.HostPOSIX, "", tc.fields) {
+			got = append(got, track.ID)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("fields %s: selected %q, want %q", tc.fields, got, tc.want)
 		}
 	}
 }

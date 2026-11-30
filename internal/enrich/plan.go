@@ -82,9 +82,80 @@ type Plan struct {
 	Skipped   []Skip  // sorted by Name
 	Failed    []Skip  // lookups that errored; retried on the next run
 	Unchanged int     // files that turned out to need nothing
+	// Fields is what the run worked on. Summary shows the columns of these
+	// fields only; a plan with none set (one made by hand) shows them all.
+	Fields FieldSet
 }
 
-// Build looks every track up and works out what would change. It never writes.
+// The names of the fields a run can work on, as --fields takes them.
+const (
+	fieldGenre = "genre"
+	fieldLabel = "label"
+	fieldYear  = "year"
+)
+
+// fieldNames is every field name, in the order they are listed and shown.
+var fieldNames = []string{fieldGenre, fieldLabel, fieldYear}
+
+// FieldSet is the choice of fields a run works on. It decides both which
+// tracks need work (only a chosen field that is generic or missing counts) and
+// what is proposed (only values for chosen fields).
+type FieldSet struct{ Genre, Label, Year bool }
+
+// AllFields is every field: what a run works on unless told otherwise.
+func AllFields() FieldSet { return FieldSet{Genre: true, Label: true, Year: true} }
+
+// field is the place in s of the field called name, or nil when name is not
+// one of fieldNames.
+func (s *FieldSet) field(name string) *bool {
+	switch name {
+	case fieldGenre:
+		return &s.Genre
+	case fieldLabel:
+		return &s.Label
+	case fieldYear:
+		return &s.Year
+	}
+	return nil
+}
+
+// String lists the chosen fields in fieldNames order: "genre, label, year".
+func (s FieldSet) String() string {
+	var names []string
+	for _, name := range fieldNames {
+		if *s.field(name) {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
+// parseFields reads a comma-separated list of field names. Case and the spaces
+// around a name do not matter, and a name given twice counts once. An empty or
+// unknown name is an error, which says what the names are.
+func parseFields(list string) (FieldSet, error) {
+	var set FieldSet
+	for _, part := range strings.Split(list, ",") {
+		chosen := set.field(strings.ToLower(strings.TrimSpace(part)))
+		if chosen == nil {
+			return FieldSet{}, fmt.Errorf("%q is not a field; choose from %s", strings.TrimSpace(part), AllFields())
+		}
+		*chosen = true
+	}
+	return set, nil
+}
+
+// needsWork reports whether one of the chosen fields is generic (genre) or
+// missing in f.
+func (s FieldSet) needsWork(f Fields) bool {
+	return s.Genre && IsGeneric(f.Genre) ||
+		s.Label && strings.TrimSpace(f.Label) == "" ||
+		s.Year && strings.TrimSpace(f.Year) == ""
+}
+
+// Build looks every track up and works out what would change in fields, the
+// fields the run works on: a track complete in those is left alone without a
+// lookup, and nothing is proposed for any other field. It never writes.
 // progress, when non-nil, is called once for each track as soon as it has been
 // dealt with, in order. A track the run stops on is reported only when it went
 // into the plan.
@@ -97,8 +168,8 @@ type Plan struct {
 // a row failed (ErrTooManyFailures). A cache hit is a success and ends such a
 // row. When the
 // source rejects the credentials it returns ErrUnauthorized and no plan.
-func Build(ctx context.Context, tracks []Track, src Source, progress func(Progress)) (*Plan, error) {
-	p := &Plan{}
+func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, progress func(Progress)) (*Plan, error) {
+	p := &Plan{Fields: fields}
 	defer p.sort() // on every way out, so a partial plan is ordered too
 	failedInARow := 0
 	for i, t := range tracks {
@@ -130,7 +201,7 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(Progre
 			name = q.Artist + trackSeparator + q.Title
 		}
 		cur := current(tags.Fields, t)
-		if !needsWork(cur) {
+		if !fields.needsWork(cur) {
 			p.Unchanged++
 			report(StatusComplete)
 			continue
@@ -172,7 +243,7 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(Progre
 			continue
 		}
 		m.Band = capped(m)
-		add := propose(cur, m.Candidate)
+		add := propose(cur, m.Candidate, fields)
 		if add == (Fields{}) {
 			skip(ReasonNothingToAdd)
 			continue
@@ -264,17 +335,14 @@ func effectiveGenre(file, library string) string {
 	return firstNonEmpty(file, library)
 }
 
-func needsWork(f Fields) bool {
-	return IsGeneric(f.Genre) || strings.TrimSpace(f.Label) == "" || strings.TrimSpace(f.Year) == ""
-}
-
-// propose applies the write rules: a generic genre is replaced by the first
-// style that is not itself generic (or, when there are no styles and the genre
-// is empty, the first broad genre); label and
-// year are filled only when empty. Nothing else is ever changed.
-func propose(old Fields, c Candidate) Fields {
+// propose applies the write rules to the chosen fields: a generic genre is
+// replaced by the first style that is not itself generic (or, when there are
+// no styles and the genre is empty, the first broad genre); label and year are
+// filled only when empty. Nothing else is ever changed, and nothing is
+// proposed for a field that is not chosen, empty or not.
+func propose(old Fields, c Candidate, fields FieldSet) Fields {
 	var add Fields
-	if IsGeneric(old.Genre) {
+	if fields.Genre && IsGeneric(old.Genre) {
 		g := ""
 		switch {
 		case len(c.Styles) > 0:
@@ -291,10 +359,10 @@ func propose(old Fields, c Candidate) Fields {
 			add.Genre = g
 		}
 	}
-	if strings.TrimSpace(old.Label) == "" {
+	if fields.Label && strings.TrimSpace(old.Label) == "" {
 		add.Label = strings.TrimSpace(c.Label)
 	}
-	if strings.TrimSpace(old.Year) == "" && c.Year > 0 {
+	if fields.Year && strings.TrimSpace(old.Year) == "" && c.Year > 0 {
 		add.Year = strconv.Itoa(c.Year)
 	}
 	return add

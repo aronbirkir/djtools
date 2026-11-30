@@ -734,7 +734,7 @@ func buildTagged(t *testing.T, q Query, src Source) *Plan {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, q.Artist, q.Title, Fields{})
-	p, err := Build(context.Background(), []Track{{Path: path}}, src, nil)
+	p, err := Build(context.Background(), []Track{{Path: path}}, src, AllFields(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

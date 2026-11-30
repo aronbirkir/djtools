@@ -168,6 +168,7 @@ func TestSummaryShowsANoteColumnOnlyWhenAnEntryHasANote(t *testing.T) {
 		t.Errorf("no entry has a note, yet the header has %s:\n%s", columnNote, out)
 	}
 	header, out = tableHeader(t, &Plan{Entries: []Entry{plain, noted}})
+	t.Logf("the table with a note:\n%s", out)
 	if !strings.HasSuffix(strings.TrimSpace(header), columnNote) {
 		t.Errorf("want %s as the last column:\n%s", columnNote, out)
 	}
@@ -193,5 +194,39 @@ func TestSummaryShowsANoteColumnOnlyWhenAnEntryHasANote(t *testing.T) {
 	}
 	if got, want := strings.Count(out, "\n"), 2+2; got != want {
 		t.Errorf("output has %d lines, want %d: the note broke a line\n%s", got, want, out)
+	}
+}
+
+func TestSummaryShowsOnlyTheColumnsOfTheChosenFields(t *testing.T) {
+	entry := Entry{Artist: "A", Title: "T", Band: BandStrong, Score: 1, Matched: "A", Source: SourceDiscogs, New: Fields{Genre: "Deep House"}}
+	columns := map[string]func(FieldSet) bool{
+		columnGenre: func(s FieldSet) bool { return s.Genre },
+		columnLabel: func(s FieldSet) bool { return s.Label },
+		columnYear:  func(s FieldSet) bool { return s.Year },
+	}
+	for _, fields := range []FieldSet{{Genre: true}, {Label: true}, {Year: true}, {Genre: true, Year: true}, AllFields()} {
+		header, out := tableHeader(t, &Plan{Entries: []Entry{entry}, Fields: fields})
+		for column, chosen := range columns {
+			if has := strings.Contains(header, column); has != chosen(fields) {
+				t.Errorf("fields %s: the header has %s: %v\n%s", fields, column, has, out)
+			}
+		}
+		for _, always := range []string{columnMatched, columnSource} {
+			if !strings.Contains(header, always) {
+				t.Errorf("fields %s: the header lacks %s:\n%s", fields, always, out)
+			}
+		}
+	}
+	// The genre column still holds the change when it is the only one.
+	_, out := tableHeader(t, &Plan{Entries: []Entry{entry}, Fields: FieldSet{Genre: true}})
+	if !strings.Contains(out, noValue+" "+arrow+" Deep House\n") {
+		t.Errorf("want the genre change to end the row:\n%s", out)
+	}
+	// A plan made by hand, with no fields named, shows them all.
+	header, out := tableHeader(t, &Plan{Entries: []Entry{entry}})
+	for column := range columns {
+		if !strings.Contains(header, column) {
+			t.Errorf("a plan with no fields set lacks %s:\n%s", column, out)
+		}
 	}
 }

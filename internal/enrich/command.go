@@ -34,6 +34,7 @@ const cacheFileName = "enrich-cache.json"
 const (
 	flagMusicBrainz = "musicbrainz"
 	flagVerbose     = "verbose"
+	flagFields      = "fields"
 )
 
 type config struct {
@@ -41,8 +42,9 @@ type config struct {
 	cache                     string // the --cache flag; "" means next to the XML
 	limit                     int
 	dryRun, yes               bool
-	musicBrainz               bool // ask MusicBrainz too
-	verbose                   bool // a progress line for every track
+	musicBrainz               bool     // ask MusicBrainz too
+	verbose                   bool     // a progress line for every track
+	fields                    FieldSet // the fields to work on (--fields)
 }
 
 // parseFlags reads the command line. When ok is false the run ends here with
@@ -58,6 +60,9 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 	fs.BoolVar(&cfg.yes, "yes", false, "skip the confirmation prompt")
 	fs.BoolVar(&cfg.musicBrainz, flagMusicBrainz, false, "also ask MusicBrainz when Discogs has no usable match; it currently supplies only a year and can be slow")
 	fs.BoolVar(&cfg.verbose, flagVerbose, false, "print a progress line for every track, not only for those that are looked up")
+	fields := fs.String(flagFields, strings.Join(fieldNames, ","),
+		"the fields to work on, a comma-separated `list` of "+AllFields().String()+
+			": a track is looked up only when one of them is generic or missing, and only they are proposed; for genres alone, --"+flagFields+" "+fieldGenre)
 	fs.StringVar(&cfg.cache, "cache", "", "lookup cache `file` (default "+cacheFileName+" next to the --xml file)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dj enrich [flags]")
@@ -73,6 +78,11 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 	}
 	if fs.NArg() != 0 {
 		fs.Usage()
+		return cfg, exitStopped, false
+	}
+	var err error
+	if cfg.fields, err = parseFields(*fields); err != nil {
+		fmt.Fprintf(stderr, "dj enrich: --%s: %v\n", flagFields, err)
 		return cfg, exitStopped, false
 	}
 	return cfg, exitOK, true
@@ -163,6 +173,9 @@ const (
 	progressIndent = "  "
 	// msgPaced opens the note on how fast lookups can go.
 	msgPaced = "lookups are paced"
+	// msgFields opens the list of fields the run works on, in the first line
+	// of stdout.
+	msgFields = "fields"
 	// msgNoLookup follows the number of tracks dealt with without a lookup.
 	msgNoLookup = "needed no lookup"
 	// msgPace follows a source's name in the pace note and takes its interval;
@@ -330,11 +343,11 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 		}
 	}
 
-	tracks := Select(coll, musicDir, rekordbox.CurrentHost(), folder)
+	tracks := Select(coll, musicDir, rekordbox.CurrentHost(), folder, cfg.fields)
 	if cfg.limit > 0 && len(tracks) > cfg.limit {
 		tracks = tracks[:cfg.limit]
 	}
-	fmt.Fprintf(stdout, "%d tracks to look up\n", len(tracks))
+	fmt.Fprintf(stdout, "%d tracks to look up (%s: %s)\n", len(tracks), msgFields, cfg.fields)
 
 	// Said as it happens: the summary may be a long way off.
 	sw, _ := src.(switcher)
@@ -345,7 +358,7 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 		fmt.Fprintln(stderr, note)
 	}
 	printer := &progressPrinter{w: stderr, verbose: cfg.verbose}
-	plan, err := Build(ctx, tracks, src, printer.track)
+	plan, err := Build(ctx, tracks, src, cfg.fields, printer.track)
 	printer.finish()
 	if err != nil {
 		// A run that stops early still shows what it found.

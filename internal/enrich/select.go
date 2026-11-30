@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/text/unicode/norm"
@@ -26,9 +27,10 @@ type Track struct {
 }
 
 // Select returns the .mp3 tracks under musicDir (and under folder, when
-// non-empty) whose genre is generic or whose label or year is missing. This is
-// a cheap pre-filter on the XML; Build re-checks each file's own tags.
-func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folder string) []Track {
+// non-empty) that need work in one of the chosen fields: a generic genre, a
+// missing label, a missing year. This is a cheap pre-filter on the XML; Build
+// re-checks each file's own tags.
+func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folder string, fields FieldSet) []Track {
 	var out []Track
 	seen := map[string]bool{}
 	for _, t := range c.Tracks {
@@ -52,7 +54,11 @@ func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folde
 			continue
 		}
 		seen[key] = true
-		if !IsGeneric(t.Genre) && strings.TrimSpace(t.Label) != "" && t.Year != 0 {
+		year := ""
+		if t.Year != 0 {
+			year = strconv.Itoa(t.Year)
+		}
+		if !fields.needsWork(Fields{Genre: t.Genre, Label: t.Label, Year: year}) {
 			continue
 		}
 		out = append(out, Track{ID: t.TrackID, Path: loc.Path, Rel: relativeTo(loc.Path, musicDir), Artist: t.Artist, Title: t.Name,

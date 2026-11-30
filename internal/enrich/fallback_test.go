@@ -293,7 +293,7 @@ func TestBuildStopsWhenTheFirstSourceOfAFallbackIsDown(t *testing.T) {
 	}
 	down := &fakeSource{name: "first", err: errors.New("network down")}
 	up := &fakeSource{name: "second", results: results}
-	p, err := Build(context.Background(), tracks, &Fallback{Sources: []Source{down, up}}, nil)
+	p, err := Build(context.Background(), tracks, &Fallback{Sources: []Source{down, up}}, AllFields(), nil)
 	if !errors.Is(err, ErrTooManyFailures) {
 		t.Fatalf("err = %v, want ErrTooManyFailures", err)
 	}

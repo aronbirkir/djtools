@@ -69,7 +69,7 @@ func newCollection(t *testing.T) (collection, *fakeSource) {
 }
 
 func (c collection) config() config {
-	return config{xmlPath: c.xml, musicDir: c.music}
+	return config{xmlPath: c.xml, musicDir: c.music, fields: AllFields()}
 }
 
 func run(t *testing.T, cfg config, src Source, stdin string) (code int, out, errOut string) {
@@ -223,7 +223,7 @@ func TestRepeatedLookupFailuresStopTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := &fakeSource{err: errors.New("network down")}
-	code, out, errOut := run(t, config{xmlPath: xml, musicDir: music, dryRun: true}, src, "")
+	code, out, errOut := run(t, config{xmlPath: xml, musicDir: music, dryRun: true, fields: AllFields()}, src, "")
 	if code != exitStopped {
 		t.Errorf("exit %d, want %d", code, exitStopped)
 	}
@@ -1034,7 +1034,7 @@ func TestProgressIsOneLineForEachTrackLookedUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	totals := strings.SplitN(strings.TrimSpace(plan.String()), ", ", 3)[2]
-	if !strings.HasPrefix(out, "3 tracks to look up\n") || !strings.Contains(out, totals) {
+	if !strings.HasPrefix(out, fmt.Sprintf("3 tracks to look up (%s: %s)\n", msgFields, AllFields())) || !strings.Contains(out, totals) {
 		t.Errorf("stdout lacks its first line or the totals %q:\n%s", totals, out)
 	}
 }
@@ -1166,5 +1166,104 @@ func TestTheSummaryNamesTracksFromTheMusicFolderDown(t *testing.T) {
 	}
 	if strings.Contains(out, c.music) {
 		t.Errorf("stdout shows where the music folder is (%s):\n%s", c.music, out)
+	}
+}
+
+func TestTheFieldsFlagDefaultsToAllThree(t *testing.T) {
+	var e bytes.Buffer
+	cfg, _, ok := parseFlags(nil, &e)
+	if !ok || cfg.fields != AllFields() {
+		t.Errorf("fields = %s (ok %v), want all: %s", cfg.fields, ok, AllFields())
+	}
+	cfg, _, ok = parseFlags([]string{"--" + flagFields, strings.ToUpper(fieldGenre) + ", " + fieldYear}, &e)
+	if want := (FieldSet{Genre: true, Year: true}); !ok || cfg.fields != want {
+		t.Errorf("fields = %s (ok %v), want %s; stderr %q", cfg.fields, ok, want, e.String())
+	}
+}
+
+// A field that does not exist is a usage error: the run ends in parseFlags,
+// before there is a source to ask.
+func TestAnUnknownFieldIsAUsageError(t *testing.T) {
+	for _, bad := range []string{"bpm", "", fieldGenre + ",bpm", fieldGenre + ","} {
+		var e bytes.Buffer
+		_, code, ok := parseFlags([]string{"--dry-run", "--" + flagFields, bad}, &e)
+		if ok || code != exitStopped {
+			t.Errorf("--%s %q: ok %v, exit %d; want the run stopped with %d", flagFields, bad, ok, code, exitStopped)
+		}
+		if !strings.Contains(e.String(), "-"+flagFields) {
+			t.Errorf("--%s %q: stderr = %q; want the flag named", flagFields, bad, e.String())
+		}
+		for _, name := range fieldNames {
+			if !strings.Contains(e.String(), name) {
+				t.Errorf("--%s %q: stderr does not list %q: %q", flagFields, bad, name, e.String())
+			}
+		}
+	}
+}
+
+func TestHelpExplainsTheFieldsFlag(t *testing.T) {
+	var e bytes.Buffer
+	if _, code, ok := parseFlags([]string{"--help"}, &e); ok || code != exitOK {
+		t.Fatalf("ok %v, exit %d", ok, code)
+	}
+	help := e.String()
+	for _, want := range append([]string{"-" + flagFields, "--" + flagFields + " " + fieldGenre, "default"}, fieldNames...) {
+		if !strings.Contains(help, want) {
+			t.Errorf("the help lacks %q:\n%s", want, help)
+		}
+	}
+}
+
+// A run on genre alone: tracks are chosen by their genre, only a genre is
+// proposed, and the table has no column for the fields left out.
+func TestARunOnGenreAloneSelectsAndProposesOnlyGenres(t *testing.T) {
+	c, src := newCollection(t)
+	// A fourth track: a specific genre, no label, no year. Not for this run.
+	specific := filepath.Join(c.music, "specific.mp3")
+	writeMP3(t, specific, "Specific Artist", "Specific Track", Fields{Genre: "Techno"})
+	doc, err := os.ReadFile(c.xml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const end = `</COLLECTION>`
+	added := strings.Replace(string(doc), end, trackXML("4", specific, "Techno", "", 0)+end, 1)
+	if added == string(doc) {
+		t.Fatal("test is broken: the track was not added to the XML")
+	}
+	if err := os.WriteFile(c.xml, []byte(added), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := c.config()
+	cfg.dryRun = true
+	_, all, _ := run(t, cfg, src, "")
+	allCalls := src.calls
+	src.calls = 0
+	cfg.fields = FieldSet{Genre: true}
+	code, out, errOut := run(t, cfg, src, "")
+	if code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	first, _, _ := strings.Cut(out, "\n")
+	if want := fmt.Sprintf("2 tracks to look up (%s: %s)", msgFields, fieldGenre); first != want {
+		t.Errorf("first line = %q, want %q", first, want)
+	}
+	if firstAll, _, _ := strings.Cut(all, "\n"); firstAll != fmt.Sprintf("3 tracks to look up (%s: %s)", msgFields, AllFields()) || allCalls != 3 {
+		t.Errorf("with every field: first line %q after %d lookups; want 3 tracks and 3 lookups", firstAll, allCalls)
+	}
+	if src.calls != 2 {
+		t.Errorf("%d lookups, want 2: the track with a specific genre is not looked up", src.calls)
+	}
+	header := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "TRACK") {
+			header = line
+		}
+	}
+	if !strings.Contains(header, columnGenre) || strings.Contains(header, columnLabel) || strings.Contains(header, columnYear) {
+		t.Errorf("header = %q; want %s and neither %s nor %s", header, columnGenre, columnLabel, columnYear)
+	}
+	if !strings.Contains(out, arrow+" Deep House") || strings.Contains(out, "Strong Label") || strings.Contains(out, "2015") || strings.Contains(out, "Specific") {
+		t.Errorf("want only genres proposed, and nothing of the track with a specific genre:\n%s", out)
 	}
 }

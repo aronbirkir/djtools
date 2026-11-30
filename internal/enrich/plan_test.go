@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -25,7 +27,7 @@ func buildOne(t *testing.T, f Fields, src Source) *Plan {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, testArtist, testTitle, f)
-	p, err := Build(context.Background(), []Track{{Path: path}}, src, nil)
+	p, err := Build(context.Background(), []Track{{Path: path}}, src, AllFields(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +140,7 @@ func TestBuildReportsLookupFailuresAndContinues(t *testing.T) {
 func TestBuildStopsOnUnauthorized(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, testArtist, testTitle, Fields{})
-	_, err := Build(context.Background(), []Track{{Path: path}}, &fakeSource{err: ErrUnauthorized}, nil)
+	_, err := Build(context.Background(), []Track{{Path: path}}, &fakeSource{err: ErrUnauthorized}, AllFields(), nil)
 	if !errors.Is(err, ErrUnauthorized) {
 		t.Errorf("err = %v", err)
 	}
@@ -148,7 +150,7 @@ func TestBuildFallsBackToXMLArtistAndTitle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, "", "", Fields{})
 	src := &fakeSource{results: map[Query][]Candidate{testQuery: {strongCandidate()}}}
-	p, err := Build(context.Background(), []Track{{Path: path, Artist: testArtist, Title: testTitle}}, src, nil)
+	p, err := Build(context.Background(), []Track{{Path: path, Artist: testArtist, Title: testTitle}}, src, AllFields(), nil)
 	if err != nil || len(p.Entries) != 1 {
 		t.Fatalf("err %v entries %+v skipped %v", err, p.Entries, p.Skipped)
 	}
@@ -157,14 +159,14 @@ func TestBuildFallsBackToXMLArtistAndTitle(t *testing.T) {
 func TestBuildSkipsTracksWithNoArtistOrTitle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, "", "", Fields{})
-	p, _ := Build(context.Background(), []Track{{Path: path}}, &fakeSource{}, nil)
+	p, _ := Build(context.Background(), []Track{{Path: path}}, &fakeSource{}, AllFields(), nil)
 	if !hasReason(p.Skipped, ReasonNoQuery) {
 		t.Errorf("skipped %v", p.Skipped)
 	}
 }
 
 func TestBuildSkipsUnreadableFiles(t *testing.T) {
-	p, _ := Build(context.Background(), []Track{{Path: filepath.Join(t.TempDir(), "missing.mp3")}}, &fakeSource{}, nil)
+	p, _ := Build(context.Background(), []Track{{Path: filepath.Join(t.TempDir(), "missing.mp3")}}, &fakeSource{}, AllFields(), nil)
 	if !hasReason(p.Skipped, ReasonUnreadable) {
 		t.Errorf("skipped %v", p.Skipped)
 	}
@@ -215,7 +217,7 @@ func TestBuildReportsEveryTrackAsItIsDealtWith(t *testing.T) {
 
 	var seen []Progress
 	lookupsAtCall := []int{}
-	p, err := Build(context.Background(), tracks, src, func(pr Progress) {
+	p, err := Build(context.Background(), tracks, src, AllFields(), func(pr Progress) {
 		seen = append(seen, pr)
 		lookupsAtCall = append(lookupsAtCall, src.calls)
 	})
@@ -276,7 +278,7 @@ func TestBuildReportsATrackTheRunStopsOnOnlyWhenItIsInThePlan(t *testing.T) {
 			}
 		}
 		var seen []Progress
-		p, err := Build(ctx, tracks, src, func(pr Progress) { seen = append(seen, pr) })
+		p, err := Build(ctx, tracks, src, AllFields(), func(pr Progress) { seen = append(seen, pr) })
 		cancel()
 		if !errors.Is(err, tc.err) {
 			t.Fatalf("%s: err = %v", name, err)
@@ -294,7 +296,7 @@ func buildTrack(t *testing.T, file Fields, track Track, c Candidate) *Plan {
 	track.Path = filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, track.Path, testArtist, testTitle, file)
 	src := &fakeSource{results: map[Query][]Candidate{testQuery: {c}}}
-	p, err := Build(context.Background(), []Track{track}, src, nil)
+	p, err := Build(context.Background(), []Track{track}, src, AllFields(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +354,7 @@ func TestBuildLeavesTracksCompleteInTheLibraryAlone(t *testing.T) {
 	src := &fakeSource{}
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, testArtist, testTitle, Fields{Genre: "Techno"})
-	p, err := Build(context.Background(), []Track{{Path: path, Label: "L", Year: 2000}}, src, nil)
+	p, err := Build(context.Background(), []Track{{Path: path, Label: "L", Year: 2000}}, src, AllFields(), nil)
 	if err != nil || p.Unchanged != 1 || src.calls != 0 {
 		t.Errorf("err %v unchanged %d lookups %d", err, p.Unchanged, src.calls)
 	}
@@ -373,7 +375,7 @@ func TestBuildKeepsTheLibrarysSpecificGenreOverTheFilesGenericOne(t *testing.T) 
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, testArtist, testTitle, Fields{Genre: GenericGenres[1], Label: "L", Year: "2000"})
 	src := &fakeSource{results: map[Query][]Candidate{testQuery: {strongCandidate()}}}
-	p, err := Build(context.Background(), []Track{{Path: path, Genre: libraryGenre}}, src, nil)
+	p, err := Build(context.Background(), []Track{{Path: path, Genre: libraryGenre}}, src, AllFields(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +425,7 @@ func TestBuildRecordsWhatTheFileItselfHolds(t *testing.T) {
 		t.Fatalf("test is broken: the file reads back as %+v, want %+v", onDisk, file)
 	}
 	src := &fakeSource{results: map[Query][]Candidate{testQuery: {strongCandidate()}}}
-	p, err := Build(context.Background(), []Track{track}, src, nil)
+	p, err := Build(context.Background(), []Track{track}, src, AllFields(), nil)
 	if err != nil || len(p.Entries) != 1 {
 		t.Fatalf("err %v entries %+v skipped %v", err, p.Entries, p.Skipped)
 	}
@@ -465,7 +467,7 @@ func numbered(t *testing.T, n int) ([]Track, []Query) {
 func TestBuildStopsAfterTooManyFailuresInARow(t *testing.T) {
 	tracks, _ := numbered(t, maxConsecutiveFailures+3)
 	src := &fakeSource{err: errors.New("network down")}
-	p, err := Build(context.Background(), tracks, src, nil)
+	p, err := Build(context.Background(), tracks, src, AllFields(), nil)
 	if !errors.Is(err, ErrTooManyFailures) {
 		t.Fatalf("err = %v, want ErrTooManyFailures", err)
 	}
@@ -491,7 +493,7 @@ func TestBuildASuccessStartsTheFailureCountAgain(t *testing.T) {
 		}
 	}
 	src := &fakeSource{failing: failing, results: map[Query][]Candidate{good: {strongCandidate()}}}
-	p, err := Build(context.Background(), tracks, src, nil)
+	p, err := Build(context.Background(), tracks, src, AllFields(), nil)
 	if err != nil || len(p.Failed) != 2*run || len(p.Entries) != 1 {
 		t.Errorf("a success: err %v, %d failed, %d entries", err, len(p.Failed), len(p.Entries))
 	}
@@ -503,7 +505,7 @@ func TestBuildASuccessStartsTheFailureCountAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	down := &fakeSource{err: boom}
-	p, err = Build(context.Background(), tracks, &Cached{Inner: down, Cache: cache}, nil)
+	p, err = Build(context.Background(), tracks, &Cached{Inner: down, Cache: cache}, AllFields(), nil)
 	if err != nil || len(p.Failed) != 2*run || len(p.Entries) != 1 || down.calls != 2*run {
 		t.Errorf("a cache hit: err %v, %d failed, %d entries, %d lookups", err, len(p.Failed), len(p.Entries), down.calls)
 	}
@@ -515,7 +517,7 @@ func TestBuildStopsWhenTheCacheCannotBeWritten(t *testing.T) {
 		results: map[Query][]Candidate{queries[0]: {strongCandidate()}},
 		failing: map[Query]error{queries[1]: fmt.Errorf("%w: disk full", ErrCacheWrite)},
 	}
-	p, err := Build(context.Background(), tracks, src, nil)
+	p, err := Build(context.Background(), tracks, src, AllFields(), nil)
 	if !errors.Is(err, ErrCacheWrite) {
 		t.Fatalf("err = %v, want ErrCacheWrite", err)
 	}
@@ -537,7 +539,7 @@ func TestBuildStopsAtOnceWhenTheSourceStaysThrottled(t *testing.T) {
 	for _, q := range queries[1:] {
 		src.failing[q] = fmt.Errorf("%s: %w", SourceDiscogs, ErrThrottled)
 	}
-	p, err := Build(context.Background(), tracks, src, nil)
+	p, err := Build(context.Background(), tracks, src, AllFields(), nil)
 	if !errors.Is(err, ErrThrottled) {
 		t.Fatalf("err = %v, want ErrThrottled", err)
 	}
@@ -565,7 +567,7 @@ func TestBuildReturnsThePartialPlanWhenCancelled(t *testing.T) {
 				cancel()
 			}
 		}
-		p, err := Build(ctx, tracks, src, nil)
+		p, err := Build(ctx, tracks, src, AllFields(), nil)
 		cancel()
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("%s: err = %v, want context.Canceled", name, err)
@@ -587,7 +589,7 @@ func TestBuildCapsAnApproximateMatchAtMedium(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, testArtist, testTitle, Fields{})
 	var seen []Progress
-	p, err := Build(context.Background(), []Track{{Path: path}}, src, func(pr Progress) { seen = append(seen, pr) })
+	p, err := Build(context.Background(), []Track{{Path: path}}, src, AllFields(), func(pr Progress) { seen = append(seen, pr) })
 	if err != nil || len(p.Entries) != 1 {
 		t.Fatalf("err %v, entries %+v, skipped %v", err, p.Entries, p.Skipped)
 	}
@@ -622,7 +624,7 @@ func TestBuildNamesSkipsAndFailuresRelativeToTheMusicFolder(t *testing.T) {
 	// A track from outside the music folder has no relative name.
 	outside := Track{Path: filepath.Join(dir, "outside.mp3")}
 
-	p, err := Build(context.Background(), []Track{missing, failing, outside}, &fakeSource{err: errors.New("network down")}, nil)
+	p, err := Build(context.Background(), []Track{missing, failing, outside}, &fakeSource{err: errors.New("network down")}, AllFields(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -669,5 +671,114 @@ func TestBuildNamesSkipsAndFailuresRelativeToTheMusicFolder(t *testing.T) {
 	}
 	if got := strings.Count(buf.String(), dir); got != 1 {
 		t.Errorf("the folder appears %d times, want once, for the track outside the music folder:\n%s", got, buf.String())
+	}
+}
+
+func TestParseFields(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  FieldSet
+	}{
+		{fieldGenre, FieldSet{Genre: true}},
+		{fieldLabel, FieldSet{Label: true}},
+		{fieldYear, FieldSet{Year: true}},
+		{fieldYear + "," + fieldGenre, FieldSet{Genre: true, Year: true}},
+		{strings.Join(fieldNames, ","), AllFields()},
+		// Case, spaces and repeats do not matter.
+		{strings.ToUpper(fieldGenre), FieldSet{Genre: true}},
+		{"  " + fieldLabel + " ,  " + strings.ToUpper(fieldYear[:1]) + fieldYear[1:] + " ", FieldSet{Label: true, Year: true}},
+		{fieldGenre + "," + fieldGenre, FieldSet{Genre: true}},
+	} {
+		got, err := parseFields(tc.value)
+		if err != nil || got != tc.want {
+			t.Errorf("parseFields(%q) = %+v, %v; want %+v", tc.value, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", " ", ",", fieldGenre + ",", "," + fieldGenre, "bpm", fieldGenre + ",bpm", fieldGenre + " " + fieldLabel} {
+		got, err := parseFields(bad)
+		if err == nil {
+			t.Errorf("parseFields(%q) = %+v with no error", bad, got)
+			continue
+		}
+		// The error says what may be chosen.
+		for _, name := range fieldNames {
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("parseFields(%q): the error does not name %q: %v", bad, name, err)
+			}
+		}
+	}
+	// The names are the three fields, and a set prints them in that order.
+	if want := []string{fieldGenre, fieldLabel, fieldYear}; !reflect.DeepEqual(fieldNames, want) {
+		t.Errorf("fieldNames = %v, want %v", fieldNames, want)
+	}
+	if got, want := AllFields().String(), strings.Join(fieldNames, ", "); got != want {
+		t.Errorf("AllFields() prints as %q, want %q", got, want)
+	}
+	if got := (FieldSet{Year: true, Genre: true}).String(); got != fieldGenre+", "+fieldYear {
+		t.Errorf("genre and year print as %q", got)
+	}
+}
+
+// buildFields is buildOne for a run that works on only some fields.
+func buildFields(t *testing.T, file Fields, fields FieldSet, c Candidate) (*Plan, *fakeSource) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, testArtist, testTitle, file)
+	src := &fakeSource{results: map[Query][]Candidate{testQuery: {c}}}
+	p, err := Build(context.Background(), []Track{{Path: path}}, src, fields, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, src
+}
+
+func TestBuildWorksOnlyOnTheChosenFields(t *testing.T) {
+	genre := FieldSet{Genre: true}
+	full := strongCandidate()
+
+	// Everything is missing, the candidate has everything: only the genre.
+	p, _ := buildFields(t, Fields{Genre: GenericGenres[0]}, genre, full)
+	if len(p.Entries) != 1 || p.Entries[0].New != (Fields{Genre: full.Styles[0]}) {
+		t.Errorf("genre only: entries %+v, skipped %v; want only the genre proposed", p.Entries, p.Skipped)
+	}
+	if p.Fields != genre {
+		t.Errorf("the plan says it worked on %s, want %s", p.Fields, genre)
+	}
+
+	// A label and a year but no style: for a run on genre that is nothing.
+	noStyle := full
+	noStyle.Styles, noStyle.Genres = nil, nil
+	p, _ = buildFields(t, Fields{Genre: GenericGenres[0]}, genre, noStyle)
+	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonNothingToAdd) {
+		t.Errorf("no style: entries %+v, skipped %v; want %q", p.Entries, p.Skipped, ReasonNothingToAdd)
+	}
+
+	// A specific genre is complete for a run on genre, whatever else is
+	// missing: no lookup.
+	p, src := buildFields(t, Fields{Genre: "Techno"}, genre, full)
+	if p.Unchanged != 1 || len(p.Entries) != 0 || src.calls != 0 {
+		t.Errorf("specific genre: unchanged %d, entries %+v, %d lookups; want it left alone without a lookup", p.Unchanged, p.Entries, src.calls)
+	}
+
+	// The other fields, each alone and as a pair.
+	year := strconv.Itoa(full.Year)
+	for _, tc := range []struct {
+		fields FieldSet
+		want   Fields
+	}{
+		{FieldSet{Label: true}, Fields{Label: full.Label}},
+		{FieldSet{Year: true}, Fields{Year: year}},
+		{FieldSet{Label: true, Year: true}, Fields{Label: full.Label, Year: year}},
+		{AllFields(), Fields{Genre: full.Styles[0], Label: full.Label, Year: year}},
+	} {
+		p, _ := buildFields(t, Fields{}, tc.fields, full)
+		if len(p.Entries) != 1 || p.Entries[0].New != tc.want {
+			t.Errorf("fields %s: entries %+v, skipped %v; want %+v proposed", tc.fields, p.Entries, p.Skipped, tc.want)
+		}
+	}
+	// A run on label leaves a track with a label alone though its genre is generic.
+	p, src = buildFields(t, Fields{Genre: GenericGenres[0], Label: "L"}, FieldSet{Label: true}, full)
+	if p.Unchanged != 1 || src.calls != 0 {
+		t.Errorf("label only, label present: unchanged %d, %d lookups", p.Unchanged, src.calls)
 	}
 }

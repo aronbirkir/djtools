@@ -19,6 +19,11 @@ const (
 
 	columnMatched = "MATCHED"
 	columnSource  = "SOURCE"
+	// One column for each field, there only when the run works on that field
+	// (Plan.Fields).
+	columnGenre = "GENRE"
+	columnLabel = "LABEL"
+	columnYear  = "YEAR"
 	// columnNote is the last column, there only when an entry has a note.
 	columnNote = "NOTE"
 	// maxNoteWidth is the widest the NOTE column gets, cut like TRACK.
@@ -37,6 +42,8 @@ const (
 // they show whether the thresholds sit in the right place. SOURCE is the
 // database the candidate came from. An old value that is the library's rather
 // than the file's carries libraryMark, explained by one line under the table.
+// GENRE, LABEL and YEAR are there for the fields the run worked on
+// (Plan.Fields; all three when it names none).
 // NOTE is there only when some entry has a note (Entry.Note: what was left out
 // of the title to find the match). Every value is passed through cell, so
 // nothing in a tag or an error can break the layout.
@@ -47,7 +54,20 @@ func Summary(w io.Writer, p *Plan) error {
 		for _, e := range p.Entries {
 			notes = notes || e.Note != ""
 		}
-		header := []string{"TRACK", "MATCH", columnMatched, columnSource, "GENRE", "LABEL", "YEAR"}
+		shown := p.Fields
+		if shown == (FieldSet{}) {
+			shown = AllFields()
+		}
+		header := []string{"TRACK", "MATCH", columnMatched, columnSource}
+		if shown.Genre {
+			header = append(header, columnGenre)
+		}
+		if shown.Label {
+			header = append(header, columnLabel)
+		}
+		if shown.Year {
+			header = append(header, columnYear)
+		}
 		if notes {
 			header = append(header, columnNote)
 		}
@@ -63,9 +83,15 @@ func Summary(w io.Writer, p *Plan) error {
 			row := []string{
 				truncate(cell(e.Artist+trackSeparator+e.Title), maxTrackWidth),
 				fmt.Sprintf("%s %.2f", e.Band, e.Score), cell(e.Matched), cell(e.Source),
-				field(e.Old.Genre, e.File.Genre, e.New.Genre),
-				field(e.Old.Label, e.File.Label, e.New.Label),
-				field(e.Old.Year, e.File.Year, e.New.Year),
+			}
+			if shown.Genre {
+				row = append(row, field(e.Old.Genre, e.File.Genre, e.New.Genre))
+			}
+			if shown.Label {
+				row = append(row, field(e.Old.Label, e.File.Label, e.New.Label))
+			}
+			if shown.Year {
+				row = append(row, field(e.Old.Year, e.File.Year, e.New.Year))
 			}
 			if notes {
 				row = append(row, truncate(cell(e.Note), maxNoteWidth))

@@ -856,7 +856,7 @@ func TestLookupFailuresArePrintedWithoutTheRequest(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.mp3")
 	writeMP3(t, path, "Tag Artist", "Tag Title", Fields{})
 	var seen []Progress
-	p, err := Build(context.Background(), []Track{{Path: path, Rel: "t.mp3"}}, NewDiscogs(testToken, gone.URL),
+	p, err := Build(context.Background(), []Track{{Path: path, Rel: "t.mp3"}}, NewDiscogs(testToken, gone.URL), AllFields(),
 		func(pr Progress) { seen = append(seen, pr) })
 	if err != nil || len(p.Failed) != 1 || len(seen) != 1 {
 		t.Fatalf("err %v, plan %+v, progress %+v", err, p, seen)
