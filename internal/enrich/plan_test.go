@@ -312,6 +312,30 @@ func TestBuildReplacesAGenreThatIsGenericInBothFileAndLibrary(t *testing.T) {
 	}
 }
 
+func TestBuildRecordsWhatTheFileItselfHolds(t *testing.T) {
+	// Every Old value here is the library's; File must still be the file's own.
+	file := Fields{Genre: GenericGenres[1]}
+	track := Track{Genre: libraryGenre, Label: "Library Label"}
+	track.Path = filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, track.Path, testArtist, testTitle, file)
+	onDisk := readBack(t, track.Path).Fields
+	if onDisk != file {
+		t.Fatalf("test is broken: the file reads back as %+v, want %+v", onDisk, file)
+	}
+	src := &fakeSource{results: map[Query][]Candidate{testQuery: {strongCandidate()}}}
+	p, err := Build(context.Background(), []Track{track}, src, nil)
+	if err != nil || len(p.Entries) != 1 {
+		t.Fatalf("err %v entries %+v skipped %v", err, p.Entries, p.Skipped)
+	}
+	e := p.Entries[0]
+	if e.File != onDisk {
+		t.Errorf("File = %+v, want what the file holds, %+v", e.File, onDisk)
+	}
+	if want := (Fields{Genre: track.Genre, Label: track.Label}); e.Old != want {
+		t.Errorf("Old = %+v, want the effective values %+v", e.Old, want)
+	}
+}
+
 func TestBuildTakesTheFirstStyleThatIsNotGeneric(t *testing.T) {
 	c := strongCandidate()
 	c.Styles = []string{GenericGenres[0], "Euro House"}

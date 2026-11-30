@@ -12,7 +12,7 @@ func TestSummaryShowsOldAndNewAndCounts(t *testing.T) {
 	p := &Plan{
 		Entries: []Entry{
 			{Path: "/m/a.mp3", Artist: "Test Artist", Title: "Strong Track", Band: BandStrong, Score: 0.957, Matched: "Candidate One", Source: SourceDiscogs,
-				Old: Fields{Genre: GenericGenres[0]}, New: Fields{Genre: "Deep House", Year: "2015"}},
+				Old: Fields{Genre: GenericGenres[0]}, File: Fields{Genre: GenericGenres[0]}, New: Fields{Genre: "Deep House", Year: "2015"}},
 			{Path: "/m/b.mp3", Artist: "Test Artist", Title: "Medium Track", Band: BandMedium, Score: 0.6, Matched: "Candidate Two", Source: SourceMusicBrainz,
 				New: Fields{Label: "Test Label"}},
 		},
@@ -44,6 +44,40 @@ func TestSummaryShowsOldAndNewAndCounts(t *testing.T) {
 	}
 }
 
+func TestSummaryMarksOldValuesThatComeFromTheLibrary(t *testing.T) {
+	fromFile := Entry{Artist: "A", Title: "From File", Band: BandStrong,
+		Old: Fields{Genre: GenericGenres[0]}, File: Fields{Genre: GenericGenres[0]}, New: Fields{Genre: "Deep House", Label: "L"}}
+	fromLibrary := Entry{Artist: "A", Title: "From Library", Band: BandStrong,
+		Old: Fields{Genre: GenericGenres[1], Year: "1999"}, New: Fields{Genre: "Techno", Label: "L"}}
+
+	var buf bytes.Buffer
+	if err := Summary(&buf, &Plan{Entries: []Entry{fromFile, fromLibrary}}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if want := GenericGenres[1] + libraryMark + " " + arrow + " Techno"; !strings.Contains(out, want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	// Only the library's genre is marked: not the file's own value, not a
+	// missing one, and not the library's year, which is not shown at all.
+	if got := strings.Count(out, libraryMark); got != 1 {
+		t.Errorf("%q appears %d times, want once:\n%s", libraryMark, got, out)
+	}
+	// The legend is one line straight under the table: header, two rows, legend.
+	lines := strings.Split(out, "\n")
+	if len(lines) < 4 || lines[3] != libraryLegend {
+		t.Errorf("want the legend %q on the line under the table:\n%s", libraryLegend, out)
+	}
+
+	buf.Reset()
+	if err := Summary(&buf, &Plan{Entries: []Entry{fromFile}}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), libraryTag) {
+		t.Errorf("no value came from the library, yet the output mentions %q:\n%s", libraryTag, buf.String())
+	}
+}
+
 func TestSummaryOfEmptyPlan(t *testing.T) {
 	var buf bytes.Buffer
 	if err := Summary(&buf, &Plan{}); err != nil {
@@ -57,7 +91,7 @@ func TestSummaryOfEmptyPlan(t *testing.T) {
 func TestSummaryKeepsControlCharactersOutOfTheTable(t *testing.T) {
 	p := &Plan{
 		Entries: []Entry{{Path: "/m/a.mp3", Artist: "Bad\tArtist", Title: "Line\nBreak\x1b[31m", Band: BandStrong,
-			Matched: "Tab\tbed", Old: Fields{Genre: "Old\nGenre"}, New: Fields{Genre: "New\rGenre", Label: "La\tbel", Year: "20\x0015"}}},
+			Matched: "Tab\tbed", Old: Fields{Genre: "Old\nGenre"}, File: Fields{Genre: "Old\nGenre"}, New: Fields{Genre: "New\rGenre", Label: "La\tbel", Year: "20\x0015"}}},
 		Skipped: []Skip{{Name: "/m/b\n.mp3", Reason: "why\x1b[2J"}},
 		Failed:  []Skip{{Name: "/m/c\t.mp3", Reason: "HTTP 500\nfake line"}},
 	}

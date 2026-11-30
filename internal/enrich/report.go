@@ -19,25 +19,45 @@ const (
 
 	columnMatched = "MATCHED"
 	columnSource  = "SOURCE"
+
+	// libraryMark follows an old value that the file does not hold: it is the
+	// rekordbox library's. libraryLegend explains it under the table.
+	libraryTag    = "(library)"
+	libraryMark   = " " + libraryTag
+	libraryLegend = libraryTag + " marks a value from the rekordbox library, not from the file's own tag"
 )
 
 // Summary writes the table of proposed changes, the skipped and failed tracks,
 // and the totals, in the aligned style of dj rename. MATCH is the band and the
 // score behind it, MATCHED the artist of the candidate that scored it: together
 // they show whether the thresholds sit in the right place. SOURCE is the
-// database the candidate came from. Every value is
+// database the candidate came from. An old value that is the library's rather
+// than the file's carries libraryMark, explained by one line under the table.
+// Every value is
 // passed through cell, so nothing in a tag or an error can break the layout.
 func Summary(w io.Writer, p *Plan) error {
 	if len(p.Entries) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "TRACK\tMATCH\t"+columnMatched+"\t"+columnSource+"\tGENRE\tLABEL\tYEAR")
+		marked := false
+		// field renders one field and notes whether its old value was marked.
+		field := func(old, file, new string) string {
+			s, fromLibrary := change(old, file, new)
+			marked = marked || fromLibrary
+			return s
+		}
 		for _, e := range p.Entries {
 			fmt.Fprintf(tw, "%s\t%s %.2f\t%s\t%s\t%s\t%s\t%s\n",
 				truncate(cell(e.Artist+" - "+e.Title), maxTrackWidth), e.Band, e.Score, cell(e.Matched), cell(e.Source),
-				change(e.Old.Genre, e.New.Genre), change(e.Old.Label, e.New.Label), change(e.Old.Year, e.New.Year))
+				field(e.Old.Genre, e.File.Genre, e.New.Genre),
+				field(e.Old.Label, e.File.Label, e.New.Label),
+				field(e.Old.Year, e.File.Year, e.New.Year))
 		}
 		if err := tw.Flush(); err != nil {
 			return err
+		}
+		if marked {
+			fmt.Fprintln(w, libraryLegend)
 		}
 	}
 	list(w, "SKIPPED", p.Skipped)
@@ -56,15 +76,20 @@ func Summary(w io.Writer, p *Plan) error {
 	return err
 }
 
-// change renders one field: "-" when it stays as it is.
-func change(old, new string) string {
+// change renders one field: "-" when it stays as it is. An old value the file
+// does not hold came from the library and is marked so; fromLibrary reports it.
+func change(old, file, new string) (s string, fromLibrary bool) {
 	if new == "" {
-		return "-"
+		return "-", false
 	}
-	if old == "" {
-		old = noValue
+	shown := noValue
+	if old != "" {
+		shown = cell(old)
+		if fromLibrary = old != file; fromLibrary {
+			shown += libraryMark
+		}
 	}
-	return cell(old) + " " + arrow + " " + cell(new)
+	return shown + " " + arrow + " " + cell(new), fromLibrary
 }
 
 // cell makes a value safe to print on one line: tabs, line breaks and every

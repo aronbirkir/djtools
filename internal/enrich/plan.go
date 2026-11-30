@@ -37,7 +37,8 @@ const progressEvery = 10
 // Entry is one file's proposed change.
 type Entry struct {
 	Path, Artist, Title string
-	Old                 Fields // the current values: the file's, or the library's where the file has none
+	Old                 Fields // the effective current values (see current): the file's or the library's
+	File                Fields // what the file itself holds, as readFile returned it
 	New                 Fields // only the values to write; "" leaves the field alone
 	Band                Band
 	Score               float64
@@ -125,7 +126,7 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 		}
 		p.Entries = append(p.Entries, Entry{
 			Path: t.Path, Artist: q.Artist, Title: q.Title,
-			Old: cur, New: add,
+			Old: cur, File: tags.Fields, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source, Matched: m.Candidate.Artist,
 		})
 	}
