@@ -24,6 +24,15 @@ const (
 	columnGenre = "GENRE"
 	columnLabel = "LABEL"
 	columnYear  = "YEAR"
+	// columnAlso comes straight after GENRE, there only when GENRE is and an
+	// entry has other styles (Entry.OtherStyles): what else the release
+	// offered, at most maxAlsoStyles of them joined by alsoSeparator and cut to
+	// maxAlsoWidth like TRACK. noAlso stands in a row that has none.
+	columnAlso    = "ALSO"
+	maxAlsoStyles = 3
+	alsoSeparator = ", "
+	maxAlsoWidth  = 40
+	noAlso        = "-"
 	// columnNote is the last column, there only when an entry has a note.
 	columnNote = "NOTE"
 	// maxNoteWidth is the widest the NOTE column gets, cut like TRACK.
@@ -43,24 +52,30 @@ const (
 // database the candidate came from. An old value that is the library's rather
 // than the file's carries libraryMark, explained by one line under the table.
 // GENRE, LABEL and YEAR are there for the fields the run worked on
-// (Plan.Fields; all three when it names none).
-// NOTE is there only when some entry has a note (Entry.Note: what was left out
-// of the title to find the match). Every value is passed through cell, so
+// (Plan.Fields; all three when it names none). ALSO follows GENRE when some
+// entry's release offered more styles than the one proposed
+// (Entry.OtherStyles), so the owner can see what else there was to choose.
+// NOTE is there only when some entry has a note (Entry.Note: why the entry
+// goes to review whatever it scored). Every value is passed through cell, so
 // nothing in a tag or an error can break the layout.
 func Summary(w io.Writer, p *Plan) error {
 	if len(p.Entries) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		notes := false
-		for _, e := range p.Entries {
-			notes = notes || e.Note != ""
-		}
 		shown := p.Fields
 		if shown == (FieldSet{}) {
 			shown = AllFields()
 		}
+		notes, also := false, false
+		for _, e := range p.Entries {
+			notes = notes || e.Note != ""
+			also = also || shown.Genre && len(e.OtherStyles) > 0
+		}
 		header := []string{"TRACK", "MATCH", columnMatched, columnSource}
 		if shown.Genre {
 			header = append(header, columnGenre)
+		}
+		if also {
+			header = append(header, columnAlso)
 		}
 		if shown.Label {
 			header = append(header, columnLabel)
@@ -86,6 +101,9 @@ func Summary(w io.Writer, p *Plan) error {
 			}
 			if shown.Genre {
 				row = append(row, field(e.Old.Genre, e.File.Genre, e.New.Genre))
+			}
+			if also {
+				row = append(row, alsoCell(e.OtherStyles))
 			}
 			if shown.Label {
 				row = append(row, field(e.Old.Label, e.File.Label, e.New.Label))
@@ -119,6 +137,17 @@ func Summary(w io.Writer, p *Plan) error {
 	_, err := fmt.Fprintf(w, "\n%d %s, %d %s, %d skipped, %d lookups failed, %d %s\n",
 		strong, BandStrong, medium, BandMedium, len(p.Skipped), len(p.Failed), p.Unchanged, StatusComplete)
 	return err
+}
+
+// alsoCell renders the ALSO column for one entry (see columnAlso).
+func alsoCell(styles []string) string {
+	if len(styles) == 0 {
+		return noAlso
+	}
+	if len(styles) > maxAlsoStyles {
+		styles = styles[:maxAlsoStyles]
+	}
+	return truncate(cell(strings.Join(styles, alsoSeparator)), maxAlsoWidth)
 }
 
 // change renders one field: "-" when it stays as it is. An old value the file

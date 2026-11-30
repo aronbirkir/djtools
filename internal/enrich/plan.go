@@ -100,6 +100,11 @@ type Entry struct {
 	// joined by noteSeparator, when both hold. An entry with a note is never
 	// strong.
 	Note string
+	// OtherStyles is what else the release New.Genre came from offered: its
+	// specific styles after the one proposed, in the source's order. Nil when
+	// no genre is proposed or it is not a style. For a borrowed genre they are
+	// the lender's.
+	OtherStyles []string
 }
 
 // Plan is everything one run would do, worked out before any file is touched.
@@ -284,11 +289,22 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 			notes = append(notes, fmt.Sprintf(noteAlbumFormat, m.Candidate.Release))
 		}
 		add := propose(cur, m.Candidate, fields)
-		if fields.Genre && IsGeneric(cur.Genre) && len(specificStyles(m.Candidate.Styles)) == 0 {
-			if from, ok := lender(m.Rest); ok {
-				add.Genre = specificStyles(from.Styles)[0]
-				notes = append(notes, fmt.Sprintf(noteBorrowedFormat, releaseName(from)))
+		// styles is where add.Genre comes from, when it is a style: add.Genre
+		// is the first of them.
+		var styles []string
+		if fields.Genre && IsGeneric(cur.Genre) {
+			styles = specificStyles(m.Candidate.Styles)
+			if len(styles) == 0 {
+				if from, ok := lender(m.Rest); ok {
+					styles = specificStyles(from.Styles)
+					add.Genre = styles[0]
+					notes = append(notes, fmt.Sprintf(noteBorrowedFormat, releaseName(from)))
+				}
 			}
+		}
+		var others []string
+		if len(styles) > 1 {
+			others = styles[1:]
 		}
 		if len(notes) > 0 {
 			m.Band = min(m.Band, BandMedium)
@@ -301,7 +317,7 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 			Path: t.Path, Artist: q.Artist, Title: q.Title,
 			Old: cur, File: tags.Fields, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source, Matched: m.Candidate.Artist,
-			Note: strings.Join(notes, noteSeparator),
+			Note: strings.Join(notes, noteSeparator), OtherStyles: others,
 		})
 		report(matchStatus(m))
 	}

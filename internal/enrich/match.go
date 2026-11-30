@@ -389,6 +389,18 @@ var neutralBrackets = map[string]bool{
 	"radio version":    true,
 	"album version":    true,
 	"single version":   true,
+	// Added after the second real dry run, where "(Original Club Mix)" was
+	// taken for a remix.
+	"original club mix":     true,
+	"club mix":              true,
+	"original extended mix": true,
+	"original radio edit":   true,
+	"radio mix":             true,
+	"main mix":              true,
+	"album mix":             true,
+	"single edit":           true,
+	"explicit":              true,
+	"clean":                 true,
 }
 
 var (

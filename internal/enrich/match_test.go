@@ -417,6 +417,16 @@ func TestNeutralBracketsAreDroppedWithoutANote(t *testing.T) {
 	}
 }
 
+// In the second real dry run "Acid As 303 (Original Club Mix)" was taken for
+// a remix.
+func TestAnOriginalClubMixIsNotAVersion(t *testing.T) {
+	const title = "Acid As 303 (Original Club Mix)"
+	want := []titleVariant{{Title: title}, {Title: "Acid As 303"}}
+	if got := titleVariants(title); !reflect.DeepEqual(got, want) || isVersionTitle(title) {
+		t.Errorf("titleVariants(%q) = %+v (a version title: %v); want %+v and no version", title, got, isVersionTitle(title), want)
+	}
+}
+
 func TestVersionBracketsAreTheOnesThatAreNotNeutral(t *testing.T) {
 	for title, want := range map[string][]string{
 		"Andromeda (feat. D.R.A.M.) (Purple Disco Machine Remix)": {"(Purple Disco Machine Remix)"},

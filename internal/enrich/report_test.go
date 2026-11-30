@@ -3,6 +3,7 @@ package enrich
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode"
@@ -160,8 +161,8 @@ func tableHeader(t *testing.T, p *Plan) (header, out string) {
 
 func TestSummaryShowsANoteColumnOnlyWhenAnEntryHasANote(t *testing.T) {
 	plain := Entry{Artist: "A", Title: "Plain", Band: BandStrong, Score: 1, Matched: "A", Source: SourceDiscogs, New: Fields{Label: "L"}}
-	const note = "without (Some Remix)"
-	noted := Entry{Artist: "A", Title: "Noted (Some Remix)", Band: BandMedium, Score: 1, Matched: "A", Source: SourceDiscogs, New: Fields{Label: "L"}, Note: note}
+	note := fmt.Sprintf(noteAlbumFormat, "Some Album")
+	noted := Entry{Artist: "A", Title: "Noted", Band: BandMedium, Score: 1, Matched: "A", Source: SourceDiscogs, New: Fields{Label: "L"}, Note: note}
 
 	header, out := tableHeader(t, &Plan{Entries: []Entry{plain}})
 	if strings.Contains(header, columnNote) {
@@ -194,6 +195,76 @@ func TestSummaryShowsANoteColumnOnlyWhenAnEntryHasANote(t *testing.T) {
 	}
 	if got, want := strings.Count(out, "\n"), 2+2; got != want {
 		t.Errorf("output has %d lines, want %d: the note broke a line\n%s", got, want, out)
+	}
+}
+
+// The shape of a single in the second real dry run, Lady Gaga's: three styles,
+// of which only the first was shown.
+func TestSummaryShowsTheOtherStylesOfTheChosenRelease(t *testing.T) {
+	single := release(testTitle, 2008, 0, "Electro", "Synth-pop", "Hip Hop")
+	p := buildGenre(t, testQuery, single)
+	header, out := tableHeader(t, p)
+	if want := noValue + " " + arrow + " Electro  Synth-pop, Hip Hop"; !strings.Contains(out, want) {
+		t.Fatalf("output lacks %q:\n%s", want, out)
+	}
+	if want := single.Styles[1:]; len(p.Entries) != 1 || !reflect.DeepEqual(p.Entries[0].OtherStyles, want) {
+		t.Fatalf("entries %+v; want the other styles %q", p.Entries, want)
+	}
+	// endsWith reports whether the header's last columns are these.
+	endsWith := func(header string, columns ...string) bool {
+		got := strings.Fields(header)
+		return len(got) >= len(columns) && reflect.DeepEqual(got[len(got)-len(columns):], columns)
+	}
+	if !endsWith(header, columnGenre, columnAlso) {
+		t.Errorf("want %s straight after %s:\n%s", columnAlso, columnGenre, out)
+	}
+
+	// Beside it: a track found only on an album with more styles than are
+	// shown (the "Version" row of the same run), and one with a single style.
+	album := release("Version", 2007, 7754, "Instrumental", "House", "Jazz-Rock", "Electro", "Trip Hop")
+	onAlbum := buildGenre(t, Query{Artist: testArtist, Title: "Valerie"}, album)
+	oneStyle := buildGenre(t, Query{Artist: testArtist, Title: "Levels"}, release("Levels", 2011, 0, "Progressive House"))
+	all := &Plan{Fields: FieldSet{Genre: true}, Entries: append(append(p.Entries, onAlbum.Entries...), oneStyle.Entries...)}
+	header, out = tableHeader(t, all)
+	t.Logf("the table with other styles and a note:\n%s", out)
+	if len(album.Styles)-1 <= maxAlsoStyles {
+		t.Fatalf("test is broken: the album has no more than %d other styles", maxAlsoStyles)
+	}
+	shown := strings.Join(album.Styles[1:1+maxAlsoStyles], alsoSeparator)
+	note := fmt.Sprintf(noteAlbumFormat, album.Release)
+	for _, want := range []string{
+		arrow + " " + album.Styles[0] + "       " + shown + "  " + note + "\n",
+		arrow + " Progressive House  " + noAlso,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if hidden := album.Styles[1+maxAlsoStyles]; strings.Contains(out, hidden) {
+		t.Errorf("more than %d other styles are shown (%q):\n%s", maxAlsoStyles, hidden, out)
+	}
+	if !endsWith(header, columnGenre, columnAlso, columnNote) {
+		t.Errorf("want %s, %s and %s to end the header, in that order:\n%s", columnGenre, columnAlso, columnNote, out)
+	}
+
+	// No column when no entry has other styles, or when the genre is not shown.
+	if header, out = tableHeader(t, oneStyle); strings.Contains(header, columnAlso) {
+		t.Errorf("no entry has other styles, yet the header has %s:\n%s", columnAlso, out)
+	}
+	if header, out = tableHeader(t, &Plan{Fields: FieldSet{Label: true}, Entries: p.Entries}); strings.Contains(header, columnAlso) {
+		t.Errorf("the genre is not shown, yet the header has %s:\n%s", columnAlso, out)
+	}
+
+	// The styles come from a service: made safe and cut like any other cell.
+	long := Entry{Artist: "A", Title: "Long", Band: BandStrong, New: Fields{Genre: "House"},
+		OtherStyles: []string{"Bad\tStyle\x1b[31m", strings.Repeat("ü", 3*maxAlsoWidth)}}
+	_, out = tableHeader(t, &Plan{Fields: FieldSet{Genre: true}, Entries: []Entry{long}})
+	if i := strings.IndexFunc(out, func(r rune) bool { return r != '\n' && unicode.IsControl(r) }); i >= 0 {
+		t.Errorf("a style put a control character in the table:\n%q", out)
+	}
+	cut := []rune("Bad Style [31m" + alsoSeparator + strings.Repeat("ü", 3*maxAlsoWidth))
+	if want := string(cut[:maxAlsoWidth-1]) + ellipsis + "\n"; !strings.Contains(out, want) {
+		t.Errorf("want the styles cut to %d characters ending in %q:\n%s", maxAlsoWidth, ellipsis, out)
 	}
 }
 
