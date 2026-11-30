@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -273,5 +274,199 @@ func TestTheCacheDefaultsToSittingNextToTheXML(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "other.json")
 	if code := Run(append(args, "--cache", other), &o, &e, strings.NewReader("")); code != exitOK {
 		t.Errorf("exit %d with --cache: %s", code, e.String())
+	}
+}
+
+// sources is the chain Run builds, over fakes, with a cache file to reload.
+type sources struct {
+	discogs, musicbrainz *fakeSource
+	path                 string
+	cache                *Cache
+}
+
+func newSources(t *testing.T) *sources {
+	t.Helper()
+	s := &sources{
+		discogs:     &fakeSource{name: SourceDiscogs, results: map[Query][]Candidate{}},
+		musicbrainz: &fakeSource{name: SourceMusicBrainz, results: map[Query][]Candidate{}},
+		path:        filepath.Join(t.TempDir(), cacheFileName),
+	}
+	s.cache = mustLoad(t, s.path)
+	return s
+}
+
+func (s *sources) lookup(t *testing.T) ([]Candidate, error) {
+	t.Helper()
+	return lookupSource(s.discogs, s.musicbrainz, s.cache).Lookup(context.Background(), testQuery)
+}
+
+// reload saves the cache and reads it back, as the next run would.
+func (s *sources) reload(t *testing.T) {
+	t.Helper()
+	if err := s.cache.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s.cache = mustLoad(t, s.path)
+}
+
+func (s *sources) wantCalls(t *testing.T, when string, discogs, musicbrainz int) {
+	t.Helper()
+	if s.discogs.calls != discogs || s.musicbrainz.calls != musicbrainz {
+		t.Errorf("%s: %d Discogs and %d MusicBrainz requests, want %d and %d",
+			when, s.discogs.calls, s.musicbrainz.calls, discogs, musicbrainz)
+	}
+}
+
+func TestADiscogsMatchNeverAsksMusicBrainz(t *testing.T) {
+	s := newSources(t)
+	hit := []Candidate{{Source: SourceDiscogs, Artist: testArtist, Label: "Test Label"}}
+	s.discogs.results[testQuery] = hit
+	s.musicbrainz.results[testQuery] = []Candidate{{Source: SourceMusicBrainz, Artist: testArtist, Title: testTitle}}
+	for _, when := range []string{"first run", "second run"} {
+		got, err := s.lookup(t)
+		if err != nil || len(got) != 1 || got[0].Source != SourceDiscogs {
+			t.Errorf("%s: got %v, %v; want the Discogs match", when, got, err)
+		}
+		s.wantCalls(t, when, 1, 0)
+		s.reload(t)
+	}
+	if _, ok := s.cache.Entries[cacheKey(SourceMusicBrainz, testQuery)]; ok {
+		t.Error("the cache holds a MusicBrainz entry for a lookup MusicBrainz was never asked")
+	}
+}
+
+func TestMusicBrainzIsAskedWhenDiscogsHasNoUsableMatchAndBothAnswersAreCached(t *testing.T) {
+	fromMB := []Candidate{{Source: SourceMusicBrainz, Artist: testArtist, Title: testTitle, Year: 2015}}
+	for name, fromDiscogs := range map[string][]Candidate{
+		"nothing": nil,
+		"weak":    {{Source: SourceDiscogs, Artist: "Somebody Else"}},
+	} {
+		s := newSources(t)
+		s.discogs.results[testQuery] = fromDiscogs
+		s.musicbrainz.results[testQuery] = fromMB
+		for _, when := range []string{"first run", "second run"} {
+			got, err := s.lookup(t)
+			if err != nil || len(got) != 1 || got[0].Source != SourceMusicBrainz {
+				t.Errorf("Discogs has %s, %s: got %v, %v; want the MusicBrainz match", name, when, got, err)
+			}
+			// The second run asks neither: Discogs's no-match is cached too.
+			s.wantCalls(t, name+", "+when, 1, 1)
+			s.reload(t)
+		}
+		for _, source := range []string{SourceDiscogs, SourceMusicBrainz} {
+			if _, ok := s.cache.Entries[cacheKey(source, testQuery)]; !ok {
+				t.Errorf("Discogs has %s: no cache entry under %s", name, source)
+			}
+		}
+		if len(s.cache.Entries) != 2 {
+			t.Errorf("Discogs has %s: %d cache entries, want one for each source", name, len(s.cache.Entries))
+		}
+	}
+}
+
+func TestADiscogsFailureIsNotAnsweredByMusicBrainzNorCached(t *testing.T) {
+	s := newSources(t)
+	boom := errors.New("network down")
+	s.discogs.err = boom
+	s.musicbrainz.results[testQuery] = []Candidate{{Source: SourceMusicBrainz, Artist: testArtist, Title: testTitle}}
+	if got, err := s.lookup(t); got != nil || !errors.Is(err, boom) {
+		t.Errorf("got %v, %v; want Discogs's error", got, err)
+	}
+	s.wantCalls(t, "Discogs down", 1, 0)
+	if len(s.cache.Entries) != 0 {
+		t.Errorf("a failed lookup left %d cache entries", len(s.cache.Entries))
+	}
+
+	// The next run asks Discogs again, and its answer wins.
+	s.reload(t)
+	s.discogs.err = nil
+	s.discogs.results[testQuery] = []Candidate{{Source: SourceDiscogs, Artist: testArtist}}
+	got, err := s.lookup(t)
+	if err != nil || len(got) != 1 || got[0].Source != SourceDiscogs {
+		t.Errorf("after Discogs came back: got %v, %v; want the Discogs match", got, err)
+	}
+	s.wantCalls(t, "Discogs back", 2, 0)
+}
+
+func TestAMusicBrainzFailureKeepsTheDiscogsAnswerCached(t *testing.T) {
+	s := newSources(t)
+	boom := errors.New("network down")
+	s.musicbrainz.err = boom
+	if got, err := s.lookup(t); got != nil || !errors.Is(err, boom) {
+		t.Errorf("got %v, %v; want MusicBrainz's error", got, err)
+	}
+	s.reload(t)
+	s.musicbrainz.err = nil
+	if got, err := s.lookup(t); got != nil || err != nil {
+		t.Errorf("got %v, %v; want a no-match", got, err)
+	}
+	// Only the failed half is repeated.
+	s.wantCalls(t, "rerun", 1, 2)
+}
+
+// The whole dry run over the real sources, each answered by a local server:
+// Discogs knows one track, MusicBrainz the other.
+func TestDryRunFallsBackToMusicBrainz(t *testing.T) {
+	c, _ := newCollection(t)
+	const mbTitle = "Medium Track"
+	discogsCalls, mbCalls := 0, 0
+	discogs, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		discogsCalls++
+		if r.URL.Query().Get(paramArtist) == strongArtist {
+			fmt.Fprintf(w, `{"results":[{"title":"%s - Some Release","year":"2015","label":["Strong Label"],"style":["Deep House"]}]}`, strongArtist)
+			return
+		}
+		w.Write([]byte(`{"results":[]}`))
+	})
+	mb, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		mbCalls++
+		fmt.Fprintf(w, `{"recordings":[{"title":%q,"artist-credit":[{"name":%q}],"first-release-date":"2001-05-01","genres":[{"name":"techno","count":2}]}]}`,
+			mbTitle, mediumArtist)
+	})
+	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
+	cfg := c.config()
+	cfg.dryRun = true
+
+	for _, when := range []string{"first run", "second run"} {
+		code, out, errOut := run(t, cfg, lookupSource(discogs, mb, cache), "")
+		if code != exitOK {
+			t.Fatalf("%s: exit %d: %s", when, code, errOut)
+		}
+		var strongRow, mediumRow string
+		for _, line := range strings.Split(out, "\n") {
+			switch {
+			case strings.HasPrefix(line, strongArtist):
+				strongRow = line
+			case strings.HasPrefix(line, mediumArtist):
+				mediumRow = line
+			}
+		}
+		if !strings.Contains(strongRow, SourceDiscogs) || !strings.Contains(strongRow, "Strong Label") {
+			t.Errorf("%s: the Discogs row is %q:\n%s", when, strongRow, out)
+		}
+		// MusicBrainz has no label to give, and its title matched: strong.
+		for _, want := range []string{SourceMusicBrainz, BandStrong.String() + " 1.00", "Techno", "2001"} {
+			if !strings.Contains(mediumRow, want) {
+				t.Errorf("%s: the MusicBrainz row lacks %q: %q\n%s", when, want, mediumRow, out)
+			}
+		}
+		// Two tracks need work; only the one Discogs lacks goes to MusicBrainz,
+		// and the second run is served from the cache.
+		if discogsCalls != 2 || mbCalls != 1 {
+			t.Errorf("%s: %d Discogs and %d MusicBrainz requests, want 2 and 1", when, discogsCalls, mbCalls)
+		}
+	}
+}
+
+func TestHelpNamesBothSources(t *testing.T) {
+	var o, e bytes.Buffer
+	if code := Run([]string{"--help"}, &o, &e, strings.NewReader("")); code != exitOK {
+		t.Fatalf("exit %d", code)
+	}
+	help := strings.ToLower(e.String())
+	for _, source := range []string{SourceDiscogs, SourceMusicBrainz} {
+		if !strings.Contains(help, source) {
+			t.Errorf("the help does not mention %s:\n%s", source, e.String())
+		}
 	}
 }

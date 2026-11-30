@@ -18,20 +18,22 @@ const (
 	ellipsis      = "…"
 
 	columnMatched = "MATCHED"
+	columnSource  = "SOURCE"
 )
 
 // Summary writes the table of proposed changes, the skipped and failed tracks,
 // and the totals, in the aligned style of dj rename. MATCH is the band and the
 // score behind it, MATCHED the artist of the candidate that scored it: together
-// they show whether the thresholds sit in the right place. Every value is
+// they show whether the thresholds sit in the right place. SOURCE is the
+// database the candidate came from. Every value is
 // passed through cell, so nothing in a tag or an error can break the layout.
 func Summary(w io.Writer, p *Plan) error {
 	if len(p.Entries) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "TRACK\tMATCH\t"+columnMatched+"\tGENRE\tLABEL\tYEAR")
+		fmt.Fprintln(tw, "TRACK\tMATCH\t"+columnMatched+"\t"+columnSource+"\tGENRE\tLABEL\tYEAR")
 		for _, e := range p.Entries {
-			fmt.Fprintf(tw, "%s\t%s %.2f\t%s\t%s\t%s\t%s\n",
-				truncate(cell(e.Artist+" - "+e.Title), maxTrackWidth), e.Band, e.Score, cell(e.Matched),
+			fmt.Fprintf(tw, "%s\t%s %.2f\t%s\t%s\t%s\t%s\t%s\n",
+				truncate(cell(e.Artist+" - "+e.Title), maxTrackWidth), e.Band, e.Score, cell(e.Matched), cell(e.Source),
 				change(e.Old.Genre, e.New.Genre), change(e.Old.Label, e.New.Label), change(e.Old.Year, e.New.Year))
 		}
 		if err := tw.Flush(); err != nil {

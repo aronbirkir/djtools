@@ -48,6 +48,7 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	cacheFlag := fs.String("cache", "", "lookup cache `file` (default "+cacheFileName+" next to the --xml file)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dj enrich [flags]")
+		fmt.Fprintln(stderr, "looks tracks up on Discogs, and on MusicBrainz when Discogs has no usable match")
 		fmt.Fprintf(stderr, "needs a Discogs personal token in $%s\n", TokenEnv)
 		fs.PrintDefaults()
 	}
@@ -75,7 +76,7 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	ctx, stop := interruptContext(context.Background())
 	defer stop()
 
-	src := &Cached{Inner: NewDiscogs(token, ""), Cache: cache, SaveEvery: saveEvery}
+	src := lookupSource(NewDiscogs(token, ""), NewMusicBrainz(""), cache)
 	code := execute(ctx, cfg, src, stdout, stderr, stdin)
 	if err := cache.Save(); err != nil {
 		fmt.Fprintf(stderr, "dj enrich: saving the cache: %v\n", err)
@@ -84,6 +85,19 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		}
 	}
 	return code
+}
+
+// lookupSource is the chain a run asks: primary first, then fallback when
+// primary has no usable match. Each is cached by itself, under its own name,
+// inside the chain. So a primary match never reaches fallback, a cached primary
+// no-match is not asked again, and an answer from fallback is never stored as
+// primary's: when primary fails nothing of it is cached and the next run asks
+// it again.
+func lookupSource(primary, fallback Source, cache *Cache) Source {
+	return Fallback{Sources: []Source{
+		&Cached{Inner: primary, Cache: cache, SaveEvery: saveEvery},
+		&Cached{Inner: fallback, Cache: cache, SaveEvery: saveEvery},
+	}}
 }
 
 // What execute tells the user when it stops early.

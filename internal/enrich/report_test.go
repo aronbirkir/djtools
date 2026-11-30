@@ -11,9 +11,9 @@ import (
 func TestSummaryShowsOldAndNewAndCounts(t *testing.T) {
 	p := &Plan{
 		Entries: []Entry{
-			{Path: "/m/a.mp3", Artist: "Test Artist", Title: "Strong Track", Band: BandStrong, Score: 0.957, Matched: "Candidate One",
+			{Path: "/m/a.mp3", Artist: "Test Artist", Title: "Strong Track", Band: BandStrong, Score: 0.957, Matched: "Candidate One", Source: SourceDiscogs,
 				Old: Fields{Genre: GenericGenres[0]}, New: Fields{Genre: "Deep House", Year: "2015"}},
-			{Path: "/m/b.mp3", Artist: "Test Artist", Title: "Medium Track", Band: BandMedium, Score: 0.6, Matched: "Candidate Two",
+			{Path: "/m/b.mp3", Artist: "Test Artist", Title: "Medium Track", Band: BandMedium, Score: 0.6, Matched: "Candidate Two", Source: SourceMusicBrainz,
 				New: Fields{Label: "Test Label"}},
 		},
 		Skipped:   []Skip{{Name: "/m/c.mp3", Reason: ReasonNoResults}},
@@ -31,8 +31,9 @@ func TestSummaryShowsOldAndNewAndCounts(t *testing.T) {
 		noValue + " " + arrow + " 2015",
 		noValue + " " + arrow + " Test Label",
 		columnMatched,
-		BandStrong.String() + " 0.96  Candidate One",
-		BandMedium.String() + " 0.60  Candidate Two",
+		columnSource,
+		BandStrong.String() + " 0.96  Candidate One  " + SourceDiscogs,
+		BandMedium.String() + " 0.60  Candidate Two  " + SourceMusicBrainz,
 		"/m/c.mp3: " + ReasonNoResults,
 		"/m/d.mp3: " + ReasonLookupFailed,
 		fmt.Sprintf("1 %s, 1 %s, 1 skipped, 1 lookups failed, 4 already complete", BandStrong, BandMedium),
