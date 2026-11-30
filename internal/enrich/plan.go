@@ -26,7 +26,7 @@ const progressEvery = 50
 // Entry is one file's proposed change.
 type Entry struct {
 	Path, Artist, Title string
-	Old                 Fields
+	Old                 Fields // the current values: the file's, or the library's where the file has none
 	New                 Fields // only the values to write; "" leaves the field alone
 	Band                Band
 	Score               float64
@@ -61,13 +61,14 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonUnreadable + ": " + err.Error()})
 			continue
 		}
-		if !needsWork(tags.Fields) {
+		cur := current(tags.Fields, t)
+		if !needsWork(cur) {
 			p.Unchanged++
 			continue
 		}
 		q := Query{
-			Artist: firstNonEmpty(queryText(tags.Artist), queryText(t.Artist)),
-			Title:  firstNonEmpty(queryText(tags.Title), queryText(t.Title)),
+			Artist: firstNonEmpty(tags.Artist, clean(t.Artist, false)),
+			Title:  firstNonEmpty(tags.Title, clean(t.Title, false)),
 		}
 		if q.Artist == "" || q.Title == "" {
 			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonNoQuery})
@@ -86,14 +87,14 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonNoMatch})
 			continue
 		}
-		add := propose(tags.Fields, m.Candidate)
+		add := propose(cur, m.Candidate)
 		if add == (Fields{}) {
 			p.Skipped = append(p.Skipped, Skip{t.Path, ReasonNothingToAdd})
 			continue
 		}
 		p.Entries = append(p.Entries, Entry{
 			Path: t.Path, Artist: q.Artist, Title: q.Title,
-			Old: tags.Fields, New: add,
+			Old: cur, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source,
 		})
 	}
@@ -103,12 +104,28 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(done, 
 	return p, nil
 }
 
+// current is each field's effective value: the file's own when it has one,
+// otherwise the library's. A file with only an ID3v1 tag reads as empty, and
+// proposing to "fill" what the library already shows would be wrong.
+func current(file Fields, t Track) Fields {
+	year := ""
+	if t.Year > 0 {
+		year = strconv.Itoa(t.Year)
+	}
+	return Fields{
+		Genre: firstNonEmpty(file.Genre, clean(t.Genre, true)),
+		Label: firstNonEmpty(file.Label, clean(t.Label, true)),
+		Year:  firstNonEmpty(file.Year, year),
+	}
+}
+
 func needsWork(f Fields) bool {
 	return IsGeneric(f.Genre) || strings.TrimSpace(f.Label) == "" || strings.TrimSpace(f.Year) == ""
 }
 
 // propose applies the write rules: a generic genre is replaced by the first
-// style (or, only when the genre is empty, the first broad genre); label and
+// style that is not itself generic (or, when there are no styles and the genre
+// is empty, the first broad genre); label and
 // year are filled only when empty. Nothing else is ever changed.
 func propose(old Fields, c Candidate) Fields {
 	var add Fields
@@ -116,7 +133,12 @@ func propose(old Fields, c Candidate) Fields {
 		g := ""
 		switch {
 		case len(c.Styles) > 0:
-			g = strings.TrimSpace(c.Styles[0])
+			for _, style := range c.Styles {
+				if style = strings.TrimSpace(style); !IsGeneric(style) {
+					g = style
+					break
+				}
+			}
 		case strings.TrimSpace(old.Genre) == "" && len(c.Genres) > 0:
 			g = strings.TrimSpace(c.Genres[0])
 		}

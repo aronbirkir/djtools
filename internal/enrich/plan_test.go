@@ -168,3 +168,90 @@ func TestBuildReportsProgress(t *testing.T) {
 		t.Errorf("progress calls = %v", seen)
 	}
 }
+
+// buildTrack is buildOne for a track that also carries the library's values.
+func buildTrack(t *testing.T, file Fields, track Track, c Candidate) *Plan {
+	t.Helper()
+	track.Path = filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, track.Path, testArtist, testTitle, file)
+	src := &fakeSource{results: map[Query][]Candidate{testQuery: {c}}}
+	p, err := Build(context.Background(), []Track{track}, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestBuildKeepsASpecificGenreKnownOnlyToTheLibrary(t *testing.T) {
+	// A file with only an ID3v1 tag reads as empty, but the library has values.
+	p := buildTrack(t, Fields{}, Track{Genre: "Techno"}, strongCandidate())
+	if len(p.Entries) != 1 {
+		t.Fatalf("entries = %d, skipped %v", len(p.Entries), p.Skipped)
+	}
+	e := p.Entries[0]
+	if e.New.Genre != "" {
+		t.Errorf("proposed genre %q over the library's specific genre", e.New.Genre)
+	}
+	if e.Old.Genre != "Techno" {
+		t.Errorf("Old.Genre = %q, want the library's value", e.Old.Genre)
+	}
+	if e.New.Label == "" || e.New.Year == "" {
+		t.Errorf("label and year are missing everywhere and should be proposed: %+v", e.New)
+	}
+}
+
+func TestBuildReplacesAGenericLibraryGenreOnlyWithAStyle(t *testing.T) {
+	generic := Track{Genre: GenericGenres[0], Label: "L", Year: 2000}
+	broadOnly := strongCandidate()
+	broadOnly.Styles = nil
+	p := buildTrack(t, Fields{}, generic, broadOnly)
+	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonNothingToAdd) {
+		t.Errorf("the library's generic genre must not be replaced by a broad one: %+v %v", p.Entries, p.Skipped)
+	}
+	c := strongCandidate()
+	p = buildTrack(t, Fields{}, generic, c)
+	if len(p.Entries) != 1 || p.Entries[0].New != (Fields{Genre: c.Styles[0]}) || p.Entries[0].Old.Genre != GenericGenres[0] {
+		t.Errorf("want only the style proposed over the library's generic genre: %+v", p.Entries)
+	}
+}
+
+func TestBuildKeepsLabelAndYearKnownOnlyToTheLibrary(t *testing.T) {
+	p := buildTrack(t, Fields{}, Track{Label: "Library Label", Year: 1998}, strongCandidate())
+	if len(p.Entries) != 1 {
+		t.Fatalf("entries = %d, skipped %v", len(p.Entries), p.Skipped)
+	}
+	e := p.Entries[0]
+	if e.New.Year != "" || e.New.Label != "" {
+		t.Errorf("proposed label %q and year %q over the library's values", e.New.Label, e.New.Year)
+	}
+	if e.Old.Label != "Library Label" || e.Old.Year != "1998" {
+		t.Errorf("Old = %+v, want the library's label and year", e.Old)
+	}
+}
+
+func TestBuildLeavesTracksCompleteInTheLibraryAlone(t *testing.T) {
+	src := &fakeSource{}
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, testArtist, testTitle, Fields{Genre: "Techno"})
+	p, err := Build(context.Background(), []Track{{Path: path, Label: "L", Year: 2000}}, src, nil)
+	if err != nil || p.Unchanged != 1 || src.calls != 0 {
+		t.Errorf("err %v unchanged %d lookups %d", err, p.Unchanged, src.calls)
+	}
+}
+
+func TestBuildPrefersTheFilesOwnValues(t *testing.T) {
+	p := buildTrack(t, Fields{Genre: "House", Year: "2001"}, Track{Genre: GenericGenres[0], Year: 1990}, strongCandidate())
+	if len(p.Entries) != 1 || p.Entries[0].Old != (Fields{Genre: "House", Year: "2001"}) {
+		t.Errorf("entries %+v", p.Entries)
+	}
+}
+
+func TestBuildTakesTheFirstStyleThatIsNotGeneric(t *testing.T) {
+	c := strongCandidate()
+	c.Styles = []string{GenericGenres[0], "Euro House"}
+	src := &fakeSource{results: map[Query][]Candidate{testQuery: {c}}}
+	p := buildOne(t, Fields{Genre: GenericGenres[1], Label: "L", Year: "2000"}, src)
+	if len(p.Entries) != 1 || p.Entries[0].New.Genre != "Euro House" {
+		t.Errorf("want the second style, the first being generic: entries %+v skipped %v", p.Entries, p.Skipped)
+	}
+}

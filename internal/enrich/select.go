@@ -15,6 +15,11 @@ type Track struct {
 	Path   string
 	Artist string // from the XML; the file's own tags win when both exist
 	Title  string
+	// The library's own values, used for a field the file's tags leave empty
+	// (a file with only an ID3v1 tag reads as empty throughout).
+	Genre string
+	Label string
+	Year  int // 0 when missing
 }
 
 // Select returns the .mp3 tracks under musicDir (and under folder, when
@@ -47,7 +52,8 @@ func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folde
 		if !IsGeneric(t.Genre) && strings.TrimSpace(t.Label) != "" && t.Year != 0 {
 			continue
 		}
-		out = append(out, Track{ID: t.TrackID, Path: loc.Path, Artist: t.Artist, Title: t.Name})
+		out = append(out, Track{ID: t.TrackID, Path: loc.Path, Artist: t.Artist, Title: t.Name,
+			Genre: t.Genre, Label: t.Label, Year: t.Year})
 	}
 	return out
 }

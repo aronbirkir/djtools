@@ -50,6 +50,12 @@ func TestSelect(t *testing.T) {
 	if got[0].Path != "/music/a/generic.mp3" {
 		t.Errorf("Path = %q", got[0].Path)
 	}
+	// The library's values travel with the track.
+	src := c.Tracks[0]
+	if got[0].Genre != src.Genre || got[0].Label != src.Label || got[0].Year != src.Year {
+		t.Errorf("track carries genre %q label %q year %d, want %q %q %d",
+			got[0].Genre, got[0].Label, got[0].Year, src.Genre, src.Label, src.Year)
+	}
 	got = Select(c, music, rekordbox.HostPOSIX, "/music/b")
 	if want := []string{"3", "4", "11"}; !equal(ids(got), want) {
 		t.Errorf("Select with folder = %v, want %v", ids(got), want)
