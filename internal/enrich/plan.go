@@ -29,7 +29,20 @@ const (
 	ReasonWeakMatch    = "best match too weak" // detail: the score, then the candidate's artist and source
 	ReasonNothingToAdd = "the match has nothing to add"
 	ReasonLookupFailed = "lookup failed"
+	// ReasonOtherVersion: the track is a remix or another version and only the
+	// original was found. Its detail is otherVersionDetail.
+	ReasonOtherVersion = "a different version"
 )
+
+// otherVersionDetail follows ReasonOtherVersion. It takes the best original
+// found (its release, quoted) and the version brackets of the tag's title:
+// `only "Hymn For The Weekend" found for (Seeb Remix)`.
+const otherVersionDetail = "only %q found for %s"
+
+// noteAlbumFormat is the note of an entry whose match is not the track's own
+// release but an album or a compilation the track is on; it takes that
+// release's title: `from "Version"`.
+const noteAlbumFormat = "from %q"
 
 // maxConsecutiveFailures is how many lookups may fail one after another before
 // Build gives up: by then the source is down or refusing, and carrying on only
@@ -71,8 +84,9 @@ type Entry struct {
 	Score               float64
 	Source              string
 	Matched             string // the matched candidate's artist, to judge the score by
-	// Note is the candidate's Approx: what was left out of the title to find
-	// it. An entry with a note is never strong.
+	// Note says why the entry needs a look before it is applied: the match is
+	// an album the track is on, not the track's own release (noteAlbumFormat).
+	// An entry with a note is never strong.
 	Note string
 }
 
@@ -242,7 +256,16 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 			skip(fmt.Sprintf("%s: %.2f (%s)", ReasonWeakMatch, m.Score, whose(m.Candidate)))
 			continue
 		}
-		m.Band = capped(m)
+		if m.OtherVersion {
+			skip(ReasonOtherVersion + ": " + fmt.Sprintf(otherVersionDetail,
+				releaseName(m.Candidate), strings.Join(versionBrackets(q.Title), " ")))
+			continue
+		}
+		note := ""
+		if onAnotherRelease(q, m.Candidate) {
+			note = fmt.Sprintf(noteAlbumFormat, m.Candidate.Release)
+			m.Band = min(m.Band, BandMedium)
+		}
 		add := propose(cur, m.Candidate, fields)
 		if add == (Fields{}) {
 			skip(ReasonNothingToAdd)
@@ -252,22 +275,26 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 			Path: t.Path, Artist: q.Artist, Title: q.Title,
 			Old: cur, File: tags.Fields, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source, Matched: m.Candidate.Artist,
-			Note: m.Candidate.Approx,
+			Note: note,
 		})
 		report(matchStatus(m))
 	}
 	return p, nil
 }
 
-// capped is the band Build gives a match: Rank's, but never strong for a
-// candidate that was found only by leaving a remix or version bracket out of
-// the search (Candidate.Approx). Its values describe the original, not the
-// tagged version, so however well it scores it has to go to review.
-func capped(m Match) Band {
-	if m.Candidate.Approx != "" && m.Band == BandStrong {
-		return BandMedium
-	}
-	return m.Band
+// onAnotherRelease reports whether c, the match for q, names a release that is
+// not the track itself (isTrack): the track was found only on an album or a
+// compilation, whose styles describe all of it. Such a match is never strong,
+// however well it scores. A candidate with no release title (MusicBrainz's)
+// stands for the recording and is not held to this.
+func onAnotherRelease(q Query, c Candidate) bool {
+	return c.Release != "" && !isTrack(q, c)
+}
+
+// releaseName names a candidate by its release, or by what else it has when
+// it has none: the recording's title, then the artist.
+func releaseName(c Candidate) string {
+	return firstNonEmpty(c.Release, firstNonEmpty(c.Title, c.Artist))
 }
 
 // readCause is why a file could not be read, without the file's path: the

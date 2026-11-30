@@ -761,17 +761,20 @@ func TestMusicBrainzTriesTheTitleWithoutItsBrackets(t *testing.T) {
 	if want := []string{first, second}; !reflect.DeepEqual(*seen, want) {
 		t.Errorf("queries\n%v\nwant\n%v", *seen, want)
 	}
-	if want := approxPrefix + "(Disco Purrfection Version)"; len(cands) != 1 || cands[0].Approx != want {
-		t.Errorf("candidates %+v; want one, noted %q", cands, want)
+	// What the bare title finds is the original recording: it comes back, and
+	// is not the version asked for.
+	if match, ok := Rank(q, cands); len(cands) != 1 || !ok || !match.OtherVersion || usable(q, cands) {
+		t.Errorf("candidates %+v, match %+v; want the original, marked as another version", cands, match)
 	}
 	if most := m.Pacing()[0].PerTrack; most != maxArtistVariants*maxTitleVariants || len(*seen) > most {
 		t.Errorf("%d requests for one track; Pacing says at most %d, want %d", len(*seen), most, maxArtistVariants*maxTitleVariants)
 	}
 
-	// Found as tagged: one request, no note. No brackets: one request.
+	// Found as tagged: one request, and it is the version. No brackets: one
+	// request.
 	m, seen = mbVariants(t, q, tagged, first)
 	cands, err = m.Lookup(context.Background(), q)
-	if err != nil || len(cands) != 1 || cands[0].Approx != "" || len(*seen) != 1 {
+	if err != nil || len(cands) != 1 || !usable(q, cands) || len(*seen) != 1 {
 		t.Errorf("found as tagged: candidates %+v after %d requests, err %v", cands, len(*seen), err)
 	}
 	bare := Query{Artist: q.Artist, Title: stripped}

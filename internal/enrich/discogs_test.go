@@ -1,6 +1,7 @@
 package enrich
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -62,8 +63,8 @@ func TestDiscogsLookupParsesResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Candidate{
-		{Source: SourceDiscogs, Artist: "Test Artist", Genres: []string{"Electronic"}, Styles: []string{"Deep House", "Tech House"}, Label: "Test Label", Year: 2015},
-		{Source: SourceDiscogs, Artist: "Test Artist", Genres: []string{"Electronic"}, Styles: []string{"Techno"}, Year: 2012},
+		{Source: SourceDiscogs, Artist: "Test Artist", Release: "Test Release", Genres: []string{"Electronic"}, Styles: []string{"Deep House", "Tech House"}, Label: "Test Label", Year: 2015},
+		{Source: SourceDiscogs, Artist: "Test Artist", Release: "Other Release", Genres: []string{"Electronic"}, Styles: []string{"Techno"}, Year: 2012},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("candidates =\n%+v\nwant\n%+v", got, want)
@@ -81,7 +82,7 @@ func TestDiscogsParsesTheLiveSampleAndMatchesANumberedArtist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Candidate{{Source: SourceDiscogs, Artist: "Disclosure (3)", Genres: []string{"Electronic"},
+	want := []Candidate{{Source: SourceDiscogs, Artist: "Disclosure (3)", Release: "Latch", Genres: []string{"Electronic"},
 		Styles: []string{"House", "UK Garage"}, Label: "Universal Music", Year: 2013}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("candidates =\n%+v\nwant\n%+v", got, want)
@@ -646,8 +647,9 @@ func TestDiscogsPageSizeIsLargerThanAHandful(t *testing.T) {
 // search is one request as a title-variant test saw it.
 type search struct{ Type, Track string }
 
-// variantDiscogs answers a search whose track is known with a release by
-// artist, and any other with nothing. It records every search in order.
+// variantDiscogs answers a search whose track is known with artist's release
+// of that name (the single of what was searched for), and any other with
+// nothing. It records every search in order.
 func variantDiscogs(t *testing.T, artist string, known ...string) (*Discogs, *[]search) {
 	t.Helper()
 	seen := new([]search)
@@ -656,7 +658,7 @@ func variantDiscogs(t *testing.T, artist string, known ...string) (*Discogs, *[]
 		*seen = append(*seen, s)
 		for _, k := range known {
 			if s.Track == k {
-				fmt.Fprintf(w, `{"results":[{"title":%q,"year":"1977","label":["Test Label"],"style":["Disco"]}]}`, artist+" - Some Release")
+				fmt.Fprintf(w, `{"results":[{"title":%q,"year":"1977","label":["Test Label"],"style":["Disco"]}]}`, artist+discogsTitleSeparator+s.Track)
 				return
 			}
 		}
@@ -678,7 +680,9 @@ func everySearch(titles ...string) []search {
 }
 
 // "Stayin Alive 1977 (Disco Purrfection Version)" found nothing in the first
-// real run; "Stayin Alive" found 56.
+// real run; "Stayin Alive" found 56. What the bare title finds is the
+// original, which does not answer for the version: every search is made, and
+// the original comes back so the skip line can name it.
 func TestDiscogsTriesTheTitleWithoutItsBrackets(t *testing.T) {
 	const tagged, stripped = "Stayin Alive 1977 (Disco Purrfection Version)", "Stayin Alive 1977"
 	q := Query{Artist: "Bee Gees", Title: tagged}
@@ -688,21 +692,19 @@ func TestDiscogsTriesTheTitleWithoutItsBrackets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// As tagged in every search first; then stripped, which the masters answer.
-	want := append(everySearch(tagged), search{typeMaster, stripped})
-	if !reflect.DeepEqual(*seen, want) {
+	if want := everySearch(tagged, stripped); !reflect.DeepEqual(*seen, want) {
 		t.Errorf("searched\n%v\nwant\n%v", *seen, want)
 	}
-	note := approxPrefix + "(Disco Purrfection Version)"
-	if len(cands) != 1 || cands[0].Approx != note {
-		t.Fatalf("candidates %+v; want one, noted %q", cands, note)
+	// The original, once from each search type of the bare title.
+	if m, ok := Rank(q, cands); len(cands) != len(discogsSearchTypes) || !ok || !m.OtherVersion || m.Candidate.Release != stripped || usable(q, cands) {
+		t.Fatalf("candidates %+v, match %+v; want the original %q from each search, marked as another version", cands, m, stripped)
 	}
 
-	// Found as tagged: one request and no note.
+	// Found as tagged, on a release of that version: one request.
 	d, seen = variantDiscogs(t, q.Artist, tagged)
 	cands, err = d.Lookup(context.Background(), q)
-	if err != nil || len(cands) != 1 || cands[0].Approx != "" || len(*seen) != 1 {
-		t.Errorf("found as tagged: candidates %+v after %d requests, err %v; want one with no note after one request", cands, len(*seen), err)
+	if m, _ := Rank(q, cands); err != nil || len(cands) != 1 || m.OtherVersion || len(*seen) != 1 {
+		t.Errorf("found as tagged: candidates %+v after %d requests, err %v; want the version's own release after one request", cands, len(*seen), err)
 	}
 
 	// Found nowhere: every variant in every search, and no more.
@@ -744,23 +746,19 @@ func buildTagged(t *testing.T, q Query, src Source) *Plan {
 }
 
 // What Discogs holds under the bare title describes the original, not the
-// remix: such a match goes to review however well the artist scores.
-func TestARemixFoundWithoutItsBracketIsMediumAndSaysSo(t *testing.T) {
-	q := Query{Artist: "Gorillaz", Title: "Andromeda (feat. D.R.A.M.) (Purple Disco Machine Remix)"}
+// remix: nothing is proposed from it, however well the artist scores.
+func TestARemixFoundOnlyWithoutItsBracketIsSkippedAndSaysSo(t *testing.T) {
+	const bracket = "(Purple Disco Machine Remix)"
+	q := Query{Artist: "Gorillaz", Title: "Andromeda (feat. D.R.A.M.) " + bracket}
 	d, seen := variantDiscogs(t, q.Artist, "Andromeda")
 	p := buildTagged(t, q, d)
-	if len(p.Entries) != 1 {
-		t.Fatalf("entries %+v, skipped %v", p.Entries, p.Skipped)
+	want := ReasonOtherVersion + ": " + fmt.Sprintf(otherVersionDetail, "Andromeda", bracket)
+	if len(p.Entries) != 0 || len(p.Skipped) != 1 || p.Skipped[0].Reason != want || len(p.Failed) != 0 {
+		t.Errorf("entries %+v, skipped %+v, failed %+v; want one skip: %s", p.Entries, p.Skipped, p.Failed, want)
 	}
-	e := p.Entries[0]
-	if e.Score != 1 || bandFor(e.Score) != BandStrong {
-		t.Fatalf("test is broken: the score is %v, which is not strong by itself", e.Score)
-	}
-	if want := approxPrefix + "(Purple Disco Machine Remix)"; e.Band != BandMedium || e.Note != want {
-		t.Errorf("band %s, note %q; want %s and %q", e.Band, e.Note, BandMedium, want)
-	}
-	// The featuring credit is never sent; the remix bracket is, first.
-	if want := append(everySearch("Andromeda (Purple Disco Machine Remix)"), search{typeMaster, "Andromeda"}); !reflect.DeepEqual(*seen, want) {
+	// The featuring credit is never sent; the remix bracket is, first. The
+	// original does not end the search.
+	if want := everySearch("Andromeda "+bracket, "Andromeda"); !reflect.DeepEqual(*seen, want) {
 		t.Errorf("searched\n%v\nwant\n%v", *seen, want)
 	}
 }
@@ -902,5 +900,146 @@ func TestDiscogsTriesArtistVariantsInOrderAndWithinTheCap(t *testing.T) {
 	d.maxRequests = perArtist + 1
 	if _, err = d.Lookup(context.Background(), q); err != nil || !reflect.DeepEqual(*seen, all[:perArtist+1]) {
 		t.Errorf("capped at %d: err %v, searched %v", d.maxRequests, err, *seen)
+	}
+}
+
+// The type=master results of three live searches of 2026-11-30, in the second
+// real dry run, as they were recorded: title, year, styles and community.have.
+// Each track is on a single of its own name and on an album that far more
+// people own, whose styles describe the whole album.
+const (
+	// artist "Mark Ronson", track "Valerie".
+	markRonsonMasters = `{"pagination":{},"results":[
+ {"type":"master","title":"Mark Ronson - Valerie","year":"2007","style":["Soul","Rhythm & Blues","Rock & Roll","Vocal"],"community":{"have":1920}},
+ {"type":"master","title":"Mark Ronson - Version Sampler","year":"2007","style":["Pop Rock"],"community":{"have":180}},
+ {"type":"master","title":"Mark Ronson - Version","year":"2007","style":["Instrumental","House","Jazz-Rock","Electro","Trip Hop"],"community":{"have":7754}},
+ {"type":"master","title":"Mark Ronson Ft. Phantom Planet - Just","year":"2008","style":["Downtempo"],"community":{"have":455}}
+]}`
+	// The same search's album row alone.
+	markRonsonAlbumOnly = `{"pagination":{},"results":[
+ {"type":"master","title":"Mark Ronson - Version","year":"2007","style":["Instrumental","House","Jazz-Rock","Electro","Trip Hop"],"community":{"have":7754}}
+]}`
+	// artist "Daft Punk", track "Get Lucky".
+	daftPunkMasters = `{"pagination":{},"results":[
+ {"type":"master","title":"Daft Punk - Get Lucky","year":"2013","style":["Funk","Electro"],"community":{"have":7312}},
+ {"type":"master","title":"Daft Punk - Random Access Memories","year":"2013","style":["Disco","Funk","Synth-pop","Electro","French House"],"community":{"have":205542}}
+]}`
+	// artist "Major Lazer", track "Lean On".
+	majorLazerMasters = `{"pagination":{},"results":[
+ {"type":"master","title":"Major Lazer - Peace Is The Mission","year":"2015","style":["Ragga","Dancehall","Dubstep","Bass Music","Bounce","Reggae"],"community":{"have":5184}},
+ {"type":"master","title":"Major Lazer - Major Lazer","year":"2015","style":["House","Dubstep","Dancehall"],"community":{"have":47}},
+ {"type":"master","title":"Major Lazer x DJ Snake Feat. MØ - Lean On","year":"2015","style":["Moombahton","Dancehall"],"community":{"have":450}},
+ {"type":"master","title":"Major Lazer - Essentials","year":"2018","style":[],"community":{"have":1582}}
+]}`
+)
+
+// The tracks as they are tagged in the library.
+var (
+	valerieQuery  = Query{Artist: "Mark Ronson", Title: "Valerie Ft. Amy Winehouse"}
+	getLuckyQuery = Query{Artist: "Daft Punk feat. Pharrell Williams", Title: "Get Lucky"}
+	leanOnQuery   = Query{Artist: "Major Lazer feat. MØ & DJ Snake", Title: "Lean On"}
+)
+
+// buildFromMasters is the one entry Build makes of q when the master search
+// answers with masters. It fails the test when there is not exactly one.
+func buildFromMasters(t *testing.T, q Query, masters string) Entry {
+	t.Helper()
+	d, _, _ := typedDiscogs(t, map[string]string{typeMaster: masters})
+	p := buildTagged(t, q, d)
+	if len(p.Entries) != 1 {
+		t.Fatalf("%s: entries %+v, skipped %v", q.Title, p.Entries, p.Skipped)
+	}
+	return p.Entries[0]
+}
+
+// "Valerie" was proposed "Instrumental", the first style of the album
+// "Version". The single is the release that is the track.
+func TestTheGenreComesFromTheSingleWhenThereIsOne(t *testing.T) {
+	for _, tc := range []struct {
+		q       Query
+		masters string
+		matched string
+		genre   string
+	}{
+		{valerieQuery, markRonsonMasters, "Mark Ronson", "Soul"},
+		{getLuckyQuery, daftPunkMasters, "Daft Punk", "Funk"},
+		// The single's artist names all three; it scores 1 against the tag, as
+		// the album rows do, so it is among the tied and chosen as the single.
+		{leanOnQuery, majorLazerMasters, "Major Lazer x DJ Snake Feat. MØ", "Moombahton"},
+	} {
+		e := buildFromMasters(t, tc.q, tc.masters)
+		if e.New.Genre != tc.genre || e.Matched != tc.matched {
+			t.Errorf("%s: genre %q from %q; want %q from %q", tc.q.Title, e.New.Genre, e.Matched, tc.genre, tc.matched)
+		}
+		if e.Band != BandStrong || e.Score != 1 || e.Note != "" {
+			t.Errorf("%s: %s %v, note %q; want %s 1 with no note", tc.q.Title, e.Band, e.Score, e.Note, BandStrong)
+		}
+	}
+}
+
+// Found only on an album, a track gets the album's styles: that goes to review.
+func TestATrackFoundOnlyOnAnAlbumIsMedium(t *testing.T) {
+	e := buildFromMasters(t, valerieQuery, markRonsonAlbumOnly)
+	if e.Score != 1 || e.Band != BandMedium {
+		t.Errorf("%s %v; want %s whatever the score", e.Band, e.Score, BandMedium)
+	}
+	if want := fmt.Sprintf(noteAlbumFormat, "Version"); e.Note != want || e.New.Genre != "Instrumental" {
+		t.Errorf("note %q, genre %q; want the album's first style for review, noted %q", e.Note, e.New.Genre, want)
+	}
+}
+
+// Made after the second real dry run's result for "Coldplay - Hymn for the
+// Weekend (Seeb Remix)", which came out strong with "Pop Rock": the single and
+// the album of the original, and the same with a release of the remix itself.
+// These are not recorded responses.
+const (
+	coldplayOriginals = `{"results":[
+ {"title":"Coldplay - A Head Full Of Dreams","year":"2015","style":["Pop Rock","Alternative Rock"]},
+ {"title":"Coldplay - Hymn For The Weekend","year":"2016","style":["Pop Rock"]}
+]}`
+	coldplayWithTheRemix = `{"results":[
+ {"title":"Coldplay - A Head Full Of Dreams","year":"2015","style":["Pop Rock","Alternative Rock"]},
+ {"title":"Coldplay - Hymn For The Weekend","year":"2016","style":["Pop Rock"]},
+ {"title":"Coldplay - Hymn For The Weekend (Seeb Remix)","year":"2016","style":["Tropical House"]}
+]}`
+)
+
+var seebRemixQuery = Query{Artist: "Coldplay", Title: "Hymn for the Weekend (Seeb Remix)"}
+
+// A remix is not the original: with no release of the remix itself nothing is
+// proposed, not even for review.
+func TestARemixIsNotEnrichedFromTheOriginal(t *testing.T) {
+	d, _, _ := typedDiscogs(t, map[string]string{typeMaster: coldplayOriginals, typeRelease: coldplayOriginals})
+	p := buildTagged(t, seebRemixQuery, d)
+	if len(p.Entries) != 0 {
+		t.Fatalf("entries %+v; want none: only the original was found", p.Entries)
+	}
+	// A skip, not a failure, naming the original's single and the bracket.
+	want := ReasonOtherVersion + ": " + fmt.Sprintf(otherVersionDetail, "Hymn For The Weekend", "(Seeb Remix)")
+	if len(p.Skipped) != 1 || p.Skipped[0].Reason != want || len(p.Failed) != 0 {
+		t.Errorf("skipped %+v, failed %+v; want one skip: %s", p.Skipped, p.Failed, want)
+	}
+	var out bytes.Buffer
+	if err := Summary(&out, p); err != nil {
+		t.Fatal(err)
+	}
+	if total := fmt.Sprintf("0 %s, 0 %s, 1 skipped, 0 lookups failed", BandStrong, BandMedium); !strings.Contains(out.String(), want) || !strings.Contains(out.String(), total) {
+		t.Errorf("want the reason and %q in the summary:\n%s", total, out.String())
+	}
+}
+
+func TestARemixIsEnrichedFromAReleaseOfThatRemix(t *testing.T) {
+	e := buildFromMasters(t, seebRemixQuery, coldplayWithTheRemix)
+	if e.New.Genre != "Tropical House" || e.Band != BandStrong || e.Note != "" {
+		t.Errorf("genre %q, %s, note %q; want the remix's own style, %s, with no note", e.New.Genre, e.Band, e.Note, BandStrong)
+	}
+}
+
+// A neutral bracket names no other version: the single is the track.
+func TestAnOriginalMixIsEnrichedFromTheSingle(t *testing.T) {
+	const single = `{"results":[{"title":"Avicii - Levels","year":"2011","style":["Progressive House"]}]}`
+	e := buildFromMasters(t, Query{Artist: "Avicii", Title: "Levels (Original Mix)"}, single)
+	if e.New.Genre != "Progressive House" || e.Band != BandStrong || e.Note != "" {
+		t.Errorf("genre %q, %s, note %q; want the single's style, %s, with no note", e.New.Genre, e.Band, e.Note, BandStrong)
 	}
 }

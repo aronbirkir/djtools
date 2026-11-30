@@ -45,7 +45,8 @@ const (
 // 2: the query groups terms instead of quoting phrases, and a title is also
 // searched for without its brackets (candidates carry Approx).
 // 3: the artist is searched for without its featuring credit, and then the
-// first of several artists alone.
+// first of several artists alone; candidates no longer carry Approx, and a
+// remix is not answered by a search that found only the original.
 const mbCacheVersion = 3
 
 // luceneSpecial holds the characters the Lucene query syntax gives a meaning
@@ -83,11 +84,11 @@ func (m *MusicBrainz) CacheVersion() int { return mbCacheVersion }
 // Lookup searches for q, trying each of artistVariants(q.Artist) in turn and
 // for each one every one of titleVariants(q.Title), one paced request each,
 // and stopping at the first whose candidates hold a usable match (see usable);
-// candidates are judged against q as it stands. Candidates found under a title
-// variant that left a remix or version bracket out carry what was left out in
-// Approx. When no variant has a usable match the candidates of all of them are
-// returned together. With no artist or no title there is nothing to search
-// for: that is a no-match, and no request is made.
+// candidates are judged against q as it stands, so for a remix only a
+// recording titled as that remix ends the search. When no variant has a usable
+// match the candidates of all of them are returned together. With no artist or
+// no title there is nothing to search for: that is a no-match, and no request
+// is made.
 func (m *MusicBrainz) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	if strings.TrimSpace(queryText(q.Artist)) == "" || strings.TrimSpace(queryText(q.Title)) == "" {
 		return nil, nil
@@ -105,7 +106,6 @@ func (m *MusicBrainz) Lookup(ctx context.Context, q Query) ([]Candidate, error) 
 			if err != nil {
 				return nil, err
 			}
-			cands = noted(cands, variant.approx())
 			if usable(q, cands) {
 				return cands, nil
 			}

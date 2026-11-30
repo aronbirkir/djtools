@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -38,6 +39,12 @@ type Match struct {
 	Candidate Candidate
 	Score     float64
 	Band      Band
+	// OtherVersion is set when the query's title names a version of a track (a
+	// remix; see versionBrackets) and no candidate sharing the best score is a
+	// release of that version. Candidate is then the best original found, and
+	// describes another recording than the one asked for: nothing of it may be
+	// used.
+	OtherVersion bool
 }
 
 // popularityShare is the share of the most popular tied candidate's
@@ -48,13 +55,18 @@ const popularityShare = 0.10
 // artistSimilarity), times the title similarity when the candidate carries a
 // track title.
 //
-// Candidates sharing the best score are told apart like this. When any of them
-// has a Popularity, only those with at least popularityShare of the largest
-// stay in: the release everybody owns is the one meant, and an obscure
-// pressing must not win on its year. Among those left the earliest known year
-// wins, which is the original rather than a reissue; then the higher
-// Popularity; then source order. With no Popularity anywhere (MusicBrainz has
-// none) that is the earliest known year, then source order.
+// Candidates sharing the best score are told apart like this. First, when any
+// of them is a release of the track itself (isTrack: the single of a plain
+// title, the release of that very version for a remix), only those stay in: an
+// album's styles describe the whole album. A remix that has no release of its
+// own among them is marked Match.OtherVersion; the singles of the original, if
+// any, then stay in, so that the best original can be named. Then, when any of
+// those left has a Popularity, the ones with at least popularityShare of the
+// largest go first: the release everybody owns is the one meant, and an obscure
+// pressing must not win on its year. Among those the earliest known year wins,
+// which is the original rather than a reissue; then the higher Popularity; then
+// source order. With no release title and no Popularity anywhere (MusicBrainz
+// has neither) that is the earliest known year, then source order.
 func Rank(q Query, cands []Candidate) (Match, bool) {
 	var tied []Candidate
 	best := 0.0
@@ -71,28 +83,121 @@ func Rank(q Query, cands []Candidate) (Match, bool) {
 	if len(tied) == 0 {
 		return Match{}, false
 	}
-	return Match{Candidate: pickTied(tied), Score: best, Band: bandFor(best)}, true
+	tied, found := trackReleases(q, tied)
+	return Match{
+		Candidate:    orderTied(tied)[0],
+		Score:        best,
+		Band:         bandFor(best),
+		OtherVersion: !found && isVersionTitle(q.Title),
+	}, true
 }
 
-// pickTied chooses among candidates with the same score (see Rank). tied is
-// not empty.
-func pickTied(tied []Candidate) Candidate {
+// trackReleases narrows tied to the candidates that are releases of the track
+// q names (isTrack), and reports whether there were any. When there are none,
+// what comes back is the singles of the title without its version, if there
+// are any (the originals of a remix), and otherwise tied as it is.
+func trackReleases(q Query, tied []Candidate) (kept []Candidate, found bool) {
+	for _, c := range tied {
+		if isTrack(q, c) {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) > 0 {
+		return kept, true
+	}
+	for _, c := range tied {
+		if isSingle(q.Title, c) {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) > 0 {
+		return kept, false
+	}
+	return tied, false
+}
+
+// orderTied puts candidates with the same score in the order of preference
+// (see Rank): those with at least popularityShare of the largest Popularity
+// first; within each of the two groups the earliest known year, then the
+// higher Popularity, then the order they came in. tied is not changed.
+func orderTied(tied []Candidate) []Candidate {
 	most := 0
 	for _, c := range tied {
 		most = max(most, c.Popularity)
 	}
 	floor := popularityShare * float64(most)
-	var pick Candidate
-	found := false
-	for _, c := range tied {
-		if float64(c.Popularity) < floor {
-			continue
+	enough := func(c Candidate) bool { return float64(c.Popularity) >= floor }
+	ordered := append([]Candidate(nil), tied...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		switch {
+		case enough(a) != enough(b):
+			return enough(a)
+		case a.Year != b.Year:
+			return earlier(a.Year, b.Year)
 		}
-		if !found || earlier(c.Year, pick.Year) || (c.Year == pick.Year && c.Popularity > pick.Popularity) {
-			pick, found = c, true
-		}
+		return a.Popularity > b.Popularity
+	})
+	return ordered
+}
+
+// isVersionTitle reports whether title names a version of a track other than
+// the one the databases file under the bare title: it has a bracket that is
+// not neutral (see versionBrackets).
+func isVersionTitle(title string) bool { return len(versionBrackets(title)) > 0 }
+
+// versionBrackets lists, as written, the brackets of title that name another
+// version: every bracket that is neither in neutralBrackets nor only a
+// featuring credit. "(Seeb Remix)" is one; "(Original Mix)" and "(feat. X)"
+// are not. A title that is nothing but brackets has none.
+func versionBrackets(title string) []string {
+	variants := titleVariants(title)
+	return variants[len(variants)-1].Dropped
+}
+
+// isTrack reports whether c is a release of the very track q names. For a
+// plain title that is a single (isSingle). For a version title only a release
+// of that version will do (isVersion): the single "Hymn For The Weekend" is
+// not the track "Hymn for the Weekend (Seeb Remix)", though it may well hold
+// it; its values are the original's.
+func isTrack(q Query, c Candidate) bool {
+	if isVersionTitle(q.Title) {
+		return isVersion(q.Title, c)
 	}
-	return pick
+	return isSingle(q.Title, c)
+}
+
+// isSingle reports whether c's release carries the title itself, compared as
+// titles are (brackets dropped): the track's own single, not an album or a
+// compilation it is on. A candidate with no release title (MusicBrainz's) is
+// never one.
+func isSingle(title string, c Candidate) bool {
+	return c.Release != "" && similarity(title, c.Release) >= StrongThreshold
+}
+
+// isVersion reports whether c is filed under title with its version kept: the
+// release title (the recording's title for a candidate without one) has the
+// words of title's version brackets too. Featuring credits and neutral
+// brackets count on neither side.
+func isVersion(title string, c Candidate) bool {
+	name := firstNonEmpty(c.Release, c.Title)
+	return name != "" && jaccard(versionWords(title), versionWords(name)) >= StrongThreshold
+}
+
+// versionWords is the word set of a title with its featuring credits and
+// neutral brackets dropped and the words of every other bracket kept.
+func versionWords(title string) map[string]bool {
+	kept := bracketed.ReplaceAllStringFunc(withoutFeaturing(title), func(b string) string {
+		if neutralBrackets[keyText(b[1:len(b)-1])] {
+			return " "
+		}
+		return b
+	})
+	set := map[string]bool{}
+	for _, w := range words(kept, false, false) {
+		set[w] = true
+	}
+	return set
 }
 
 // bandFor maps a score to its band; a score exactly on a threshold counts as
@@ -260,16 +365,13 @@ func words(s string, stripBrackets, stripFeaturing bool) []string {
 // maxTitleVariants is the most forms of one title a source is asked for.
 const maxTitleVariants = 2
 
-// approxPrefix opens the note on a candidate that was found only by leaving
-// brackets out of the search; the brackets left out follow it.
-const approxPrefix = "without "
-
 // neutralBrackets are the bracketed parts of a title that name no other
 // version of the track than the one the databases file it under: leaving one
 // out of a search finds the same recording. They are compared as keyText folds
 // them. A bracket that is only a featuring credit is neutral too (see
 // featuringCredit). Every other bracket ("... Remix", "... Version", a
-// country) names something else, and a match found without it is approximate.
+// country) names something else: the title is a version title (see
+// versionBrackets), and what is filed under the bare title is not that track.
 var neutralBrackets = map[string]bool{
 	"original mix":     true,
 	"original":         true,
@@ -298,15 +400,6 @@ type titleVariant struct {
 	// Dropped lists, as written, the brackets left out of Title that are not
 	// neutral (see neutralBrackets); nil when there are none.
 	Dropped []string
-}
-
-// approx is the note for a candidate found under this variant (see
-// Candidate.Approx): empty unless a bracket that is not neutral was dropped.
-func (v titleVariant) approx() string {
-	if len(v.Dropped) == 0 {
-		return ""
-	}
-	return approxPrefix + strings.Join(v.Dropped, " ")
 }
 
 // titleVariants derives from a tag title the titles to search for, in the
@@ -393,16 +486,4 @@ func artistVariants(artist string) []string {
 func tidy(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	return strings.NewReplacer(" )", ")", " ]", "]").Replace(s)
-}
-
-// noted returns cands with Approx set to approx on each; cands itself when
-// there is nothing to note.
-func noted(cands []Candidate, approx string) []Candidate {
-	if approx == "" {
-		return cands
-	}
-	for i := range cands {
-		cands[i].Approx = approx
-	}
-	return cands
 }

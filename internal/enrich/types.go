@@ -31,19 +31,19 @@ type Candidate struct {
 	Artist string
 	// Title is the track title when the source reports one. Discogs search
 	// results carry only a release title, so it is empty for Discogs.
-	Title  string
-	Genres []string // broad genres, for example "Electronic"
-	Styles []string // specific styles, for example "Deep House"
-	Label  string
-	Year   int // 0 when unknown
+	Title string
+	// Release is the title of the release the candidate stands for: for
+	// Discogs the part of the result's title after the " - ", which is the
+	// track's own title for a single and something else for an album. Empty
+	// for MusicBrainz.
+	Release string
+	Genres  []string // broad genres, for example "Electronic"
+	Styles  []string // specific styles, for example "Deep House"
+	Label   string
+	Year    int // 0 when unknown
 	// Popularity is how many Discogs users own the release (community.have);
 	// 0 when unknown, as it always is for MusicBrainz.
 	Popularity int
-	// Approx is empty for a candidate found under the title as tagged. For one
-	// found only by leaving a remix or version bracket out of the search it
-	// says what was left out ("without (Purple Disco Machine Remix)"): the
-	// candidate then describes the original, not the tagged version.
-	Approx string
 }
 
 // Source looks a track up. No match is a nil slice and a nil error.

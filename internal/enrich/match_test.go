@@ -397,8 +397,8 @@ func TestArtistVariants(t *testing.T) {
 	}
 }
 
-// Every bracket in the neutral set is dropped without a note, however it is
-// cased or punctuated; a remix beside it still is one.
+// Every bracket in the neutral set is dropped without naming a version,
+// however it is cased or punctuated; a remix beside it still is one.
 func TestNeutralBracketsAreDroppedWithoutANote(t *testing.T) {
 	if len(neutralBrackets) == 0 {
 		t.Fatal("no neutral brackets")
@@ -406,8 +406,8 @@ func TestNeutralBracketsAreDroppedWithoutANote(t *testing.T) {
 	for n := range neutralBrackets {
 		for _, bracket := range []string{"(" + strings.ToUpper(n) + ")", "[" + strings.ReplaceAll(n, " ", "-") + "]"} {
 			got := titleVariants("Track " + bracket)
-			if len(got) != 2 || got[1].Title != "Track" || got[1].Dropped != nil || got[1].approx() != "" {
-				t.Errorf("%s: variants %+v; want %q found without a note", bracket, got, "Track")
+			if len(got) != 2 || got[1].Title != "Track" || got[1].Dropped != nil || isVersionTitle("Track "+bracket) {
+				t.Errorf("%s: variants %+v; want %q, and no version named", bracket, got, "Track")
 			}
 			got = titleVariants("Track (Somebody Remix) " + bracket)
 			if len(got) != 2 || !reflect.DeepEqual(got[1].Dropped, []string{"(Somebody Remix)"}) {
@@ -417,12 +417,76 @@ func TestNeutralBracketsAreDroppedWithoutANote(t *testing.T) {
 	}
 }
 
-func TestApproxNotesWhatWasDropped(t *testing.T) {
-	v := titleVariants("Andromeda (feat. D.R.A.M.) (Purple Disco Machine Remix)")
-	if got := v[0].approx(); got != "" {
-		t.Errorf("the first variant drops only a featuring credit, yet its note is %q", got)
+func TestVersionBracketsAreTheOnesThatAreNotNeutral(t *testing.T) {
+	for title, want := range map[string][]string{
+		"Andromeda (feat. D.R.A.M.) (Purple Disco Machine Remix)": {"(Purple Disco Machine Remix)"},
+		"Hymn for the Weekend (Seeb Remix)":                       {"(Seeb Remix)"},
+		"Track (One Remix) [Another Version] (Radio Edit)":        {"(One Remix)", "[Another Version]"},
+		"Levels (Original Mix)":                                   nil,
+		"Latch (feat. Sam Smith)":                                 nil,
+		"Latch":                                                   nil,
+		"(Intro)":                                                 nil,
+	} {
+		if got := versionBrackets(title); !reflect.DeepEqual(got, want) || isVersionTitle(title) != (want != nil) {
+			t.Errorf("versionBrackets(%q) = %q (a version title: %v), want %q", title, got, isVersionTitle(title), want)
+		}
 	}
-	if got, want := v[len(v)-1].approx(), approxPrefix+"(Purple Disco Machine Remix)"; got != want {
-		t.Errorf("note = %q, want %q", got, want)
+}
+
+// A release is the track when it is filed under the track's own title: for a
+// remix, with the remix named.
+func TestIsTrack(t *testing.T) {
+	release := func(title string) Candidate { return Candidate{Artist: "A", Release: title} }
+	tests := []struct {
+		title string
+		c     Candidate
+		want  bool
+	}{
+		{"Valerie Ft. Amy Winehouse", release("Valerie"), true},
+		{"Valerie Ft. Amy Winehouse", release("Version"), false},
+		{"Levels (Original Mix)", release("Levels"), true},
+		{"Levels", release("Levels (Radio Edit)"), true},
+		{"Hymn for the Weekend (Seeb Remix)", release("Hymn For The Weekend"), false},
+		{"Hymn for the Weekend (Seeb Remix)", release("A Head Full Of Dreams"), false},
+		{"Hymn for the Weekend (Seeb Remix)", release("Hymn For The Weekend (Seeb Remix)"), true},
+		{"Hymn for the Weekend (Seeb Remix)", release("Hymn For The Weekend [Seeb Remix] (Radio Edit)"), true},
+		{"Hymn for the Weekend (Seeb Remix)", release("Hymn For The Weekend (Another Remix)"), false},
+		{"Andromeda (feat. D.R.A.M.) (Bonobo Remix)", release("Andromeda (Bonobo Remix)"), true},
+		// A candidate with no release title: a recording titled as the version
+		// is that version; for a plain title there is nothing to tell by.
+		{"Hymn for the Weekend (Seeb Remix)", Candidate{Artist: "A", Title: "Hymn for the Weekend (Seeb Remix)"}, true},
+		{"Hymn for the Weekend (Seeb Remix)", Candidate{Artist: "A", Title: "Hymn for the Weekend"}, false},
+		{"Hymn for the Weekend (Seeb Remix)", Candidate{Artist: "A"}, false},
+		{"Valerie", Candidate{Artist: "A", Title: "Valerie"}, false},
+	}
+	for _, tc := range tests {
+		if got := isTrack(Query{Artist: "A", Title: tc.title}, tc.c); got != tc.want {
+			t.Errorf("isTrack(%q, release %q, title %q) = %v, want %v", tc.title, tc.c.Release, tc.c.Title, got, tc.want)
+		}
+	}
+}
+
+// Among equal scores a release of the track goes before any album, whatever
+// the album's popularity or year; with none, the order is as it was.
+func TestRankPrefersTheReleaseThatIsTheTrack(t *testing.T) {
+	q := Query{Artist: "A B", Title: "The Track"}
+	album := Candidate{Artist: q.Artist, Release: "The Album", Year: 1990, Popularity: 100000}
+	single := Candidate{Artist: q.Artist, Release: q.Title, Year: 1991, Popularity: 1}
+	reissue := Candidate{Artist: q.Artist, Release: q.Title, Year: 2005, Popularity: 500}
+	if m, _ := Rank(q, []Candidate{album, reissue, single}); !reflect.DeepEqual(m.Candidate, reissue) || m.OtherVersion {
+		// Among the singles the usual order: the first single has too few owners.
+		t.Errorf("picked %+v, want the popular enough single %+v", m.Candidate, reissue)
+	}
+	if m, _ := Rank(q, []Candidate{album, single}); !reflect.DeepEqual(m.Candidate, single) {
+		t.Errorf("picked %+v, want the single %+v", m.Candidate, single)
+	}
+	other := Candidate{Artist: q.Artist, Release: "Another Album", Year: 1980, Popularity: 20000}
+	if m, _ := Rank(q, []Candidate{album, other}); !reflect.DeepEqual(m.Candidate, other) {
+		t.Errorf("with no single: picked %+v, want the earliest popular enough %+v", m.Candidate, other)
+	}
+	// A better score still wins over a single.
+	tribute := Candidate{Artist: "A B Tribute", Release: q.Title}
+	if m, _ := Rank(q, []Candidate{tribute, album}); !reflect.DeepEqual(m.Candidate, album) {
+		t.Errorf("picked %+v, want the better score %+v", m.Candidate, album)
 	}
 }

@@ -578,39 +578,81 @@ func TestBuildReturnsThePartialPlanWhenCancelled(t *testing.T) {
 	}
 }
 
-// A candidate that was found only by dropping a remix or version bracket is
-// never strong, whatever its score; the band the track is reported with, the
-// one in the plan and the note all say so.
-func TestBuildCapsAnApproximateMatchAtMedium(t *testing.T) {
-	const note = "without (Some Remix)"
-	approx := strongCandidate()
-	approx.Approx = note
-	src := &fakeSource{results: map[Query][]Candidate{testQuery: {approx}}}
+// buildQuery is Build for one file tagged with q, with the progress it reports.
+func buildQuery(t *testing.T, q Query, cands ...Candidate) (*Plan, []Progress) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "t.mp3")
-	writeMP3(t, path, testArtist, testTitle, Fields{})
+	writeMP3(t, path, q.Artist, q.Title, Fields{})
 	var seen []Progress
+	src := &fakeSource{results: map[Query][]Candidate{q: cands}}
 	p, err := Build(context.Background(), []Track{{Path: path}}, src, AllFields(), func(pr Progress) { seen = append(seen, pr) })
-	if err != nil || len(p.Entries) != 1 {
-		t.Fatalf("err %v, entries %+v, skipped %v", err, p.Entries, p.Skipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, seen
+}
+
+// A remix for which only the original was found is skipped, whatever the
+// original scores: nothing of the original is proposed, for any field. The
+// plan and the progress line give the same reason.
+func TestBuildSkipsAVersionWhenOnlyTheOriginalWasFound(t *testing.T) {
+	const bracket = "(Some Remix)"
+	q := Query{Artist: testArtist, Title: testTitle + " " + bracket}
+	original := strongCandidate()
+	original.Release = testTitle
+	album := strongCandidate()
+	album.Release = "Some Album"
+
+	p, seen := buildQuery(t, q, album, original)
+	want := ReasonOtherVersion + ": " + fmt.Sprintf(otherVersionDetail, testTitle, bracket)
+	if len(p.Entries) != 0 || len(p.Failed) != 0 || len(p.Skipped) != 1 || p.Skipped[0].Reason != want {
+		t.Fatalf("entries %+v, skipped %+v, failed %+v; want one skip: %s", p.Entries, p.Skipped, p.Failed, want)
+	}
+	if len(seen) != 1 || seen[0].Status != want || !seen[0].LookedUp {
+		t.Errorf("progress %+v; want the status %q", seen, want)
+	}
+
+	// With a release of that version among them, that one is used: strong, and
+	// with nothing to note.
+	remix := strongCandidate()
+	remix.Release, remix.Styles = q.Title, []string{"Tropical House"}
+	p, _ = buildQuery(t, q, album, original, remix)
+	if len(p.Entries) != 1 || p.Entries[0].New.Genre != remix.Styles[0] || p.Entries[0].Band != BandStrong || p.Entries[0].Note != "" {
+		t.Errorf("with the remix's release: entries %+v, skipped %+v; want its style, %s, no note", p.Entries, p.Skipped, BandStrong)
+	}
+
+	// A weak match is reported as weak, version or not.
+	weak := original
+	weak.Artist = "Somebody Else"
+	if p, _ = buildQuery(t, q, weak); len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonWeakMatch) {
+		t.Errorf("a weak original: entries %+v, skipped %v", p.Entries, p.Skipped)
+	}
+}
+
+// A match that is an album the track is on is never strong, and says which
+// album; one with no release title is not held to that.
+func TestBuildCapsAMatchOnAnotherReleaseAtMedium(t *testing.T) {
+	album := strongCandidate()
+	album.Release = "Some Album"
+	p, seen := buildQuery(t, testQuery, album)
+	if len(p.Entries) != 1 {
+		t.Fatalf("entries %+v, skipped %v", p.Entries, p.Skipped)
 	}
 	e := p.Entries[0]
-	if e.Band != BandMedium || e.Note != note || e.Score < StrongThreshold {
-		t.Errorf("band %s, note %q, score %v; want %s with the note, the score still above %v", e.Band, e.Note, e.Score, BandMedium, StrongThreshold)
+	if want := fmt.Sprintf(noteAlbumFormat, album.Release); e.Band != BandMedium || e.Note != want || e.Score < StrongThreshold {
+		t.Errorf("band %s, note %q, score %v; want %s noted %q, the score still above %v", e.Band, e.Note, e.Score, BandMedium, want, StrongThreshold)
 	}
 	if len(seen) != 1 || !strings.HasPrefix(seen[0].Status, BandMedium.String()) {
 		t.Errorf("progress %+v; want the status to start with %s", seen, BandMedium)
 	}
 
-	// The same candidate without the note is strong, and a weak one stays weak.
-	p = buildOne(t, Fields{}, &fakeSource{results: map[Query][]Candidate{testQuery: {strongCandidate()}}})
-	if len(p.Entries) != 1 || p.Entries[0].Band != BandStrong || p.Entries[0].Note != "" {
-		t.Errorf("without a note: entries %+v", p.Entries)
-	}
-	weak := approx
-	weak.Artist = "Somebody Else"
-	p = buildOne(t, Fields{}, &fakeSource{results: map[Query][]Candidate{testQuery: {weak}}})
-	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonWeakMatch) {
-		t.Errorf("a weak approximate match: entries %+v, skipped %v", p.Entries, p.Skipped)
+	single := strongCandidate()
+	single.Release = testTitle
+	for name, c := range map[string]Candidate{"the single": single, "no release title": strongCandidate()} {
+		p, _ = buildQuery(t, testQuery, c)
+		if len(p.Entries) != 1 || p.Entries[0].Band != BandStrong || p.Entries[0].Note != "" {
+			t.Errorf("%s: entries %+v; want %s with no note", name, p.Entries, BandStrong)
+		}
 	}
 }
 

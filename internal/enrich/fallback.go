@@ -168,8 +168,10 @@ func printable(s string) string {
 	return truncate(strings.Join(strings.Fields(cell(s)), " "), maxReasonRunes)
 }
 
-// usable reports whether cands hold a match Build would act on.
+// usable reports whether cands hold a match Build would act on: one that is
+// not weak and, when q names a remix or another version, is a release of that
+// version and not the original (Match.OtherVersion).
 func usable(q Query, cands []Candidate) bool {
 	m, ok := Rank(q, cands)
-	return ok && m.Band != BandWeak
+	return ok && m.Band != BandWeak && !m.OtherVersion
 }

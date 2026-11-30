@@ -28,6 +28,9 @@ const (
 	// answer is not always near the top: the original "Daddy Cool" was the
 	// fifth of 88 masters.
 	discogsPageSize = 50
+	// discogsTitleSeparator sits between the artist and the release in a
+	// result's title, "Mark Ronson - Version".
+	discogsTitleSeparator = " - "
 	// notOnLabel starts Discogs's placeholder for a release with no label,
 	// "Not On Label (Artist Self-released)".
 	notOnLabel = "Not On Label"
@@ -55,7 +58,8 @@ var discogsSearchTypes = []string{typeMaster, typeRelease}
 // carry Popularity, and a title is also searched for without its brackets
 // (candidates carry Approx).
 // 3: the artist is searched for without its featuring credit, and then the
-// first of several artists alone.
+// first of several artists alone; candidates carry Release and no longer
+// Approx, and a remix is not answered by a search that found only the original.
 const discogsCacheVersion = 3
 
 // discogsMaxRequests is the most search requests one lookup makes: every
@@ -95,12 +99,12 @@ func (d *Discogs) CacheVersion() int { return discogsCacheVersion }
 // every one of discogsSearchTypes, one paced request each and never more than
 // discogsMaxRequests in all. The first search whose candidates hold a usable
 // match (see usable) is the answer; candidates are judged against q as it
-// stands, whichever variant found them. Candidates found under a title variant
-// that left a remix or version bracket out carry what was left out in Approx.
-// When no search has a usable match, the candidates of all of them are
-// returned together, so the caller can still report how weak the best was.
-// With no artist or no title there is nothing to search for: that is a
-// no-match, and no request is made.
+// stands, whichever variant found them, so for a remix only a release of that
+// remix ends the search. When no search has a usable match, the candidates of
+// all of them are returned together, so the caller can still report how weak
+// the best was, or which original was all there is of a remix. With no artist
+// or no title there is nothing to search for: that is a no-match, and no
+// request is made.
 func (d *Discogs) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	if strings.TrimSpace(queryText(q.Artist)) == "" || strings.TrimSpace(queryText(q.Title)) == "" {
 		return nil, nil
@@ -126,7 +130,6 @@ func (d *Discogs) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 				if err != nil {
 					return nil, err
 				}
-				cands = noted(cands, variant.approx())
 				if usable(q, cands) {
 					return cands, nil
 				}
@@ -184,14 +187,16 @@ func parseDiscogs(body []byte) ([]Candidate, error) {
 	}
 	var out []Candidate
 	for _, x := range *r.Results {
-		artist, _, ok := strings.Cut(x.Title, " - ")
+		artist, release, ok := strings.Cut(x.Title, discogsTitleSeparator)
 		if !ok {
 			continue
 		}
 		year, _ := strconv.Atoi(strings.Trim(string(x.Year), `" `))
 		out = append(out, Candidate{
-			Source: SourceDiscogs,
-			Artist: strings.TrimSpace(artist),
+			Source:  SourceDiscogs,
+			Artist:  strings.TrimSpace(artist),
+			Release: strings.TrimSpace(release),
+
 			Genres: x.Genre,
 			Styles: x.Style,
 			Label:  firstLabel(x.Label),
