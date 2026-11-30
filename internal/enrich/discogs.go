@@ -28,6 +28,11 @@ const (
 	discogsInterval = 1100 * time.Millisecond
 )
 
+// discogsCacheVersion is Discogs's own cache version (see Versioned). Raise it
+// when the search parameters or what parseDiscogs makes of a response change,
+// so that only the Discogs entries are looked up again.
+const discogsCacheVersion = 1
+
 // Discogs looks tracks up through the Discogs database search.
 type Discogs struct {
 	Token   string
@@ -44,6 +49,8 @@ func NewDiscogs(token, baseURL string) *Discogs {
 }
 
 func (d *Discogs) Name() string { return SourceDiscogs }
+
+func (d *Discogs) CacheVersion() int { return discogsCacheVersion }
 
 // Lookup searches for q. With no artist or no title there is nothing to search
 // for: that is a no-match, and no request is made.

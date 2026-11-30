@@ -8,13 +8,36 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 )
 
-// cacheVersion is the format of the cache file. Raise it whenever what a source
-// stores in a Candidate changes meaning, so stale entries are looked up again.
-const cacheVersion = 1
+// cacheVersion is the format of the cache file: its shape and the layout of
+// its keys. Raising it discards every entry of every source, so raise it only
+// when the file itself changes. A change to how one source asks or reads its
+// answers belongs in that source's own version (see Versioned), which orphans
+// only that source's entries.
+const cacheVersion = 2
+
+// Versioned is implemented by a source whose cached answers depend on how it
+// builds its query and parses the response. CacheVersion is part of the cache
+// key, so raising it makes that source's older entries unreachable (they are
+// looked up again) and leaves every other source's entries in use.
+type Versioned interface {
+	CacheVersion() int
+}
+
+// defaultSourceVersion is the cache version of a source that declares none.
+const defaultSourceVersion = 1
+
+// sourceVersion is s's cache version.
+func sourceVersion(s Source) int {
+	if v, ok := s.(Versioned); ok {
+		return v.CacheVersion()
+	}
+	return defaultSourceVersion
+}
 
 // ErrCacheWrite means the cache file could not be written. It wraps the
 // underlying error. The lookup that triggered the save did succeed, but a run
@@ -107,7 +130,7 @@ type Cached struct {
 func (s *Cached) Name() string { return s.Inner.Name() }
 
 func (s *Cached) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
-	key := cacheKey(s.Inner.Name(), q)
+	key := cacheKey(s.Inner, q)
 	if cands, ok := s.Cache.Entries[key]; ok {
 		return cands, nil
 	}
@@ -125,15 +148,21 @@ func (s *Cached) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	return cands, nil
 }
 
-// cacheKey identifies a lookup. Unlike the matcher's tokens it keeps every
-// word, brackets included, because the source is sent the full title: "Track
-// (Original Mix)" and "Track (Foo Remix)" are different lookups.
-func cacheKey(source string, q Query) string {
-	return source + keySeparator + keyText(q.Artist) + keySeparator + keyText(q.Title)
+// cacheKey identifies a lookup: the source, its cache version, and the query.
+// Unlike the matcher's tokens it keeps every word, brackets included, because
+// the source is sent the full title: "Track (Original Mix)" and "Track (Foo
+// Remix)" are different lookups.
+func cacheKey(s Source, q Query) string {
+	return s.Name() + keyVersionMark + strconv.Itoa(sourceVersion(s)) +
+		keySeparator + keyText(q.Artist) + keySeparator + keyText(q.Title)
 }
 
-// keySeparator joins the parts of a cache key.
-const keySeparator = "|"
+const (
+	// keySeparator joins the parts of a cache key.
+	keySeparator = "|"
+	// keyVersionMark sits between a source's name and its cache version.
+	keyVersionMark = "@v"
+)
 
 // keyText folds diacritics and case, turns everything that is not a letter or
 // digit into a space, and collapses whitespace. A name with no letters or

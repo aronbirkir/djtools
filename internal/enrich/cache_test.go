@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -130,7 +131,7 @@ func TestSourcesSharingACacheKeepSeparateEntries(t *testing.T) {
 
 func TestLoadCacheDiscardsOtherVersions(t *testing.T) {
 	q := Query{Artist: "Test Artist", Title: "Test Track"}
-	entries, err := json.Marshal(map[string][]Candidate{cacheKey((&fakeSource{}).Name(), q): {{Artist: "Stale"}}})
+	entries, err := json.Marshal(map[string][]Candidate{cacheKey(&fakeSource{}, q): {{Artist: "Stale"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,5 +248,86 @@ func TestCachedKeyFoldsDiacritics(t *testing.T) {
 		Query{Artist: "Bjork", Title: "T"})
 	if got != 1 {
 		t.Errorf("Björk and Bjork should share an entry; inner called %d times, want 1", got)
+	}
+}
+
+// versionedSource is a fakeSource that declares a cache version of its own.
+type versionedSource struct {
+	*fakeSource
+	version int
+}
+
+func (v *versionedSource) CacheVersion() int { return v.version }
+
+// Changing how one source asks or parses must not throw away what the others
+// answered: only that source's entries are looked up again.
+func TestBumpingASourcesVersionOrphansOnlyThatSourcesEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.json")
+	fromA, fromB := []Candidate{{Artist: "From A"}}, []Candidate{{Artist: "From B"}}
+	a := &versionedSource{fakeSource: &fakeSource{name: "a", results: map[Query][]Candidate{testQuery: fromA}}, version: 7}
+	b := &fakeSource{name: "b", results: map[Query][]Candidate{testQuery: fromB}}
+	lookupBoth := func(when string) {
+		t.Helper()
+		cache := mustLoad(t, path)
+		for _, tc := range []struct {
+			src  Source
+			want []Candidate
+		}{{a, fromA}, {b, fromB}} {
+			got, err := (&Cached{Inner: tc.src, Cache: cache}).Lookup(context.Background(), testQuery)
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s, source %s: got %v, %v", when, tc.src.Name(), got, err)
+			}
+		}
+		if err := cache.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookupBoth("first run")
+	lookupBoth("same versions")
+	if a.calls != 1 || b.calls != 1 {
+		t.Fatalf("asked %d and %d times; want once each, the rerun being served from the cache", a.calls, b.calls)
+	}
+	a.version++
+	lookupBoth("a's version raised")
+	if a.calls != 2 {
+		t.Errorf("source a was asked %d times; want 2: its entries from the older version must not be served", a.calls)
+	}
+	if b.calls != 1 {
+		t.Errorf("source b was asked %d times; want 1: its entries must outlive a's version change", b.calls)
+	}
+}
+
+// Each real source declares its own version, and it is what the key carries.
+func TestTheRealSourcesAreCachedUnderTheirOwnVersions(t *testing.T) {
+	for _, tc := range []struct {
+		src     Source
+		version int
+	}{
+		{NewDiscogs(testToken, ""), discogsCacheVersion},
+		{NewMusicBrainz(""), mbCacheVersion},
+	} {
+		if got := sourceVersion(tc.src); got != tc.version {
+			t.Errorf("%s: cache version %d, want %d", tc.src.Name(), got, tc.version)
+		}
+		same := &versionedSource{fakeSource: &fakeSource{name: tc.src.Name()}, version: tc.version}
+		if got, want := cacheKey(tc.src, testQuery), cacheKey(same, testQuery); got != want {
+			t.Errorf("%s: key %q, want %q", tc.src.Name(), got, want)
+		}
+		same.version++
+		if key := cacheKey(tc.src, testQuery); key == cacheKey(same, testQuery) {
+			t.Errorf("%s: key %q is the same after a version change", tc.src.Name(), key)
+		}
+		if strings.Contains(cacheKey(tc.src, testQuery), testToken) {
+			t.Errorf("%s: the key carries the token", tc.src.Name())
+		}
+	}
+	// A source that declares no version has the default one.
+	plain := &fakeSource{}
+	if got := sourceVersion(plain); got != defaultSourceVersion {
+		t.Errorf("unversioned source: version %d, want %d", got, defaultSourceVersion)
+	}
+	declared := &versionedSource{fakeSource: plain, version: defaultSourceVersion}
+	if cacheKey(plain, testQuery) != cacheKey(declared, testQuery) {
+		t.Error("declaring the default version changed the key")
 	}
 }

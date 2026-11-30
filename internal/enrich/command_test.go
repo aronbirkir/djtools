@@ -363,7 +363,7 @@ func TestRunStopsBeforeAnyLookupWhenTheCacheCannotBeWritten(t *testing.T) {
 	}
 	cachePath := filepath.Join(locked, cacheFileName)
 	warm := mustLoad(t, cachePath)
-	warm.Entries[cacheKey(SourceDiscogs, testQuery)] = []Candidate{strongCandidate()}
+	warm.Entries[cacheKey(NewDiscogs(testToken, ""), testQuery)] = []Candidate{strongCandidate()}
 	warm.dirty++
 	if err := warm.Save(); err != nil {
 		t.Fatal(err)
@@ -467,7 +467,7 @@ func TestADiscogsMatchNeverAsksMusicBrainz(t *testing.T) {
 		s.wantCalls(t, when, 1, 0)
 		s.reload(t)
 	}
-	if _, ok := s.cache.Entries[cacheKey(SourceMusicBrainz, testQuery)]; ok {
+	if _, ok := s.cache.Entries[cacheKey(s.musicbrainz, testQuery)]; ok {
 		t.Error("the cache holds a MusicBrainz entry for a lookup MusicBrainz was never asked")
 	}
 }
@@ -490,9 +490,9 @@ func TestMusicBrainzIsAskedWhenDiscogsHasNoUsableMatchAndBothAnswersAreCached(t 
 			s.wantCalls(t, name+", "+when, 1, 1)
 			s.reload(t)
 		}
-		for _, source := range []string{SourceDiscogs, SourceMusicBrainz} {
+		for _, source := range []Source{s.discogs, s.musicbrainz} {
 			if _, ok := s.cache.Entries[cacheKey(source, testQuery)]; !ok {
-				t.Errorf("Discogs has %s: no cache entry under %s", name, source)
+				t.Errorf("Discogs has %s: no cache entry under %s", name, source.Name())
 			}
 		}
 		if len(s.cache.Entries) != 2 {

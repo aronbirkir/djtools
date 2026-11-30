@@ -30,6 +30,11 @@ const (
 	mbRetryWait = 2 * time.Second
 )
 
+// mbCacheVersion is MusicBrainz's own cache version (see Versioned). Raise it
+// when the query or what parseMusicBrainz makes of a response changes, so that
+// only the MusicBrainz entries are looked up again.
+const mbCacheVersion = 1
+
 // luceneSpecial holds the characters the Lucene query syntax gives a meaning
 // to. Each is escaped with a backslash, inside a quoted phrase too.
 const luceneSpecial = `\+-&|!(){}[]^"~*?:/`
@@ -51,6 +56,8 @@ func NewMusicBrainz(baseURL string) *MusicBrainz {
 }
 
 func (m *MusicBrainz) Name() string { return SourceMusicBrainz }
+
+func (m *MusicBrainz) CacheVersion() int { return mbCacheVersion }
 
 // Lookup searches for q. With no artist or no title there is nothing to search
 // for: that is a no-match, and no request is made.
