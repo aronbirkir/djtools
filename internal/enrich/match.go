@@ -128,19 +128,24 @@ var (
 	featuring = regexp.MustCompile(`\s(?:(?:feat|ft)\.|(?:feat|ft|featuring)\s).*$`)
 )
 
+// foldDiacritics lower-cases s, decomposes it and drops the combining marks, so
+// "Björk" and "Bjork" (or NFC and NFD spellings of one name) agree.
+func foldDiacritics(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) {
+			return -1
+		}
+		return r
+	}, strings.ToLower(norm.NFD.String(s)))
+}
+
 // tokens lower-cases s and folds it to a comparable form: decomposed, with
 // combining marks dropped so "Björk" and "Bjork" (or NFC and NFD spellings of
 // the same name) agree. Featuring tails and brackets go first, then apostrophes
 // and dots are deleted inside words ("Don't" is "dont", "M.I.A." is "mia") and
 // any other punctuation separates words.
 func tokens(s string, stripBrackets bool) []string {
-	s = strings.ToLower(norm.NFD.String(s))
-	s = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Mn, r) {
-			return -1
-		}
-		return r
-	}, s)
+	s = foldDiacritics(s)
 	if stripBrackets {
 		s = bracketed.ReplaceAllString(s, " ")
 	}
