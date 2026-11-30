@@ -11,14 +11,26 @@ import (
 	"unicode"
 )
 
+// cacheVersion is the format of the cache file. Raise it whenever what a source
+// stores in a Candidate changes meaning, so stale entries are looked up again.
+const cacheVersion = 1
+
+// ErrCacheWrite means the cache file could not be written. It wraps the
+// underlying error. The lookup that triggered the save did succeed, but a run
+// that cannot save is paying for lookups it will have to repeat.
+var ErrCacheWrite = errors.New("cannot write the lookup cache")
+
 // Cache keeps lookup results on disk so a rerun makes no API calls.
 type Cache struct {
 	path    string
 	dirty   int
+	Version int                    `json:"version"`
 	Entries map[string][]Candidate `json:"entries"`
 }
 
-// LoadCache reads the cache at path. A missing file is an empty cache.
+// LoadCache reads the cache at path. A missing file is an empty cache, and so
+// is one written in another format version (or before versions existed): its
+// entries are dropped and looked up again.
 func LoadCache(path string) (*Cache, error) {
 	c := &Cache{path: path}
 	b, err := os.ReadFile(path)
@@ -30,6 +42,10 @@ func LoadCache(path string) (*Cache, error) {
 			return nil, fmt.Errorf("read cache %s: %w", path, err)
 		}
 	}
+	if c.Version != cacheVersion {
+		c.Entries = nil
+	}
+	c.Version = cacheVersion
 	if c.Entries == nil {
 		c.Entries = map[string][]Candidate{}
 	}
@@ -58,7 +74,8 @@ func (c *Cache) Save() error {
 }
 
 // Cached wraps a Source with a Cache. Results, including "no match", are
-// remembered; errors are not, so a rerun retries only the failures.
+// remembered; errors are not, so a rerun retries only the failures. A failed
+// periodic save is returned as ErrCacheWrite.
 type Cached struct {
 	Inner     Source
 	Cache     *Cache
@@ -80,7 +97,7 @@ func (s *Cached) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	s.Cache.dirty++
 	if s.SaveEvery > 0 && s.Cache.dirty >= s.SaveEvery {
 		if err := s.Cache.Save(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrCacheWrite, err)
 		}
 	}
 	return cands, nil
@@ -90,17 +107,26 @@ func (s *Cached) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 // word, brackets included, because the source is sent the full title: "Track
 // (Original Mix)" and "Track (Foo Remix)" are different lookups.
 func cacheKey(source string, q Query) string {
-	return source + "|" + keyText(q.Artist) + "|" + keyText(q.Title)
+	return source + keySeparator + keyText(q.Artist) + keySeparator + keyText(q.Title)
 }
 
+// keySeparator joins the parts of a cache key.
+const keySeparator = "|"
+
 // keyText folds diacritics and case, turns everything that is not a letter or
-// digit into a space, and collapses whitespace.
-func keyText(s string) string {
-	s = strings.Map(func(r rune) rune {
+// digit into a space, and collapses whitespace. A name with no letters or
+// digits ("!!!", "+/-") would fold to nothing and collide with every other such
+// name, so it is kept as written: lower-cased, trimmed, and without the key
+// separator.
+func keyText(raw string) string {
+	s := strings.Map(func(r rune) rune {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			return r
 		}
 		return ' '
-	}, foldDiacritics(s))
-	return strings.Join(strings.Fields(s), " ")
+	}, foldDiacritics(raw))
+	if s = strings.Join(strings.Fields(s), " "); s != "" {
+		return s
+	}
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(raw)), keySeparator, "\u00a6")
 }

@@ -2,7 +2,10 @@ package enrich
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -93,6 +96,101 @@ func TestCachedSavesPeriodically(t *testing.T) {
 	c.Lookup(context.Background(), Query{Artist: "B", Title: "U"})
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("not saved after SaveEvery lookups: %v", err)
+	}
+
+	// The count starts again after a save: the next save is SaveEvery later.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	c.Lookup(context.Background(), Query{Artist: "C", Title: "V"})
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("saved again one lookup after a save")
+	}
+	c.Lookup(context.Background(), Query{Artist: "D", Title: "W"})
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("not saved SaveEvery lookups after the last save: %v", err)
+	}
+}
+
+func TestSourcesSharingACacheKeepSeparateEntries(t *testing.T) {
+	cache := mustLoad(t, filepath.Join(t.TempDir(), "c.json"))
+	q := Query{Artist: "Test Artist", Title: "Test Track"}
+	one := &fakeSource{name: "one", results: map[Query][]Candidate{q: {{Artist: "From One"}}}}
+	two := &fakeSource{name: "two", results: map[Query][]Candidate{q: {{Artist: "From Two"}}}}
+	for _, inner := range []*fakeSource{one, two, one, two} {
+		got, err := (&Cached{Inner: inner, Cache: cache}).Lookup(context.Background(), q)
+		if err != nil || !reflect.DeepEqual(got, inner.results[q]) {
+			t.Errorf("source %s: got %v, %v", inner.Name(), got, err)
+		}
+	}
+	if one.calls != 1 || two.calls != 1 {
+		t.Errorf("each source should be asked once; got %d and %d", one.calls, two.calls)
+	}
+}
+
+func TestLoadCacheDiscardsOtherVersions(t *testing.T) {
+	q := Query{Artist: "Test Artist", Title: "Test Track"}
+	entries, err := json.Marshal(map[string][]Candidate{cacheKey((&fakeSource{}).Name(), q): {{Artist: "Stale"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"a newer version":  fmt.Sprintf(`{"version":%d,"entries":%s}`, cacheVersion+1, entries),
+		"no version field": fmt.Sprintf(`{"entries":%s}`, entries),
+	}
+	for name, content := range files {
+		path := filepath.Join(t.TempDir(), "c.json")
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cache, err := LoadCache(path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		inner := &fakeSource{}
+		c := &Cached{Inner: inner, Cache: cache}
+		if got, _ := c.Lookup(context.Background(), q); len(got) != 0 || inner.calls != 1 {
+			t.Errorf("%s: stale entries were served: got %v, inner calls %d", name, got, inner.calls)
+		}
+		// What it saves is readable by this version.
+		if err := cache.Save(); err != nil {
+			t.Fatal(err)
+		}
+		again := &fakeSource{}
+		(&Cached{Inner: again, Cache: mustLoad(t, path)}).Lookup(context.Background(), q)
+		if again.calls != 0 {
+			t.Errorf("%s: the rewritten cache was discarded on the next load", name)
+		}
+	}
+}
+
+func TestCachedReportsAFailedSaveAsErrCacheWrite(t *testing.T) {
+	// The folder does not exist, so the save cannot succeed.
+	path := filepath.Join(t.TempDir(), "missing", "c.json")
+	c := &Cached{Inner: &fakeSource{}, Cache: mustLoad(t, path), SaveEvery: 1}
+	_, err := c.Lookup(context.Background(), Query{Artist: "A", Title: "T"})
+	if !errors.Is(err, ErrCacheWrite) {
+		t.Errorf("err = %v, want ErrCacheWrite", err)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("err = %v, want it to wrap the underlying error", err)
+	}
+}
+
+func TestCachedKeyKeepsNamesWithoutLettersApart(t *testing.T) {
+	got := lookupCount(t,
+		Query{Artist: "!!!", Title: "T"},
+		Query{Artist: "+/-", Title: "T"},
+		Query{Artist: " !!! ", Title: "t"})
+	if got != 2 {
+		t.Errorf("!!! and +/- must not share a cache entry (and padding must not split one); inner called %d times, want 2", got)
+	}
+	// A name made of the key separator must not pass for another field.
+	got = lookupCount(t,
+		Query{Artist: "|", Title: ""},
+		Query{Artist: "", Title: "|"})
+	if got != 2 {
+		t.Errorf("a separator in a name forged another key; inner called %d times, want 2", got)
 	}
 }
 
