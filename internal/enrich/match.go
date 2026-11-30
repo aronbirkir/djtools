@@ -57,13 +57,20 @@ func Rank(q Query, cands []Candidate) (Match, bool) {
 	if !found {
 		return Match{}, false
 	}
-	switch {
-	case best.Score >= StrongThreshold:
-		best.Band = BandStrong
-	case best.Score >= MediumThreshold:
-		best.Band = BandMedium
-	}
+	best.Band = bandFor(best.Score)
 	return best, true
+}
+
+// bandFor maps a score to its band; a score exactly on a threshold counts as
+// reaching it.
+func bandFor(score float64) Band {
+	switch {
+	case score >= StrongThreshold:
+		return BandStrong
+	case score >= MediumThreshold:
+		return BandMedium
+	}
+	return BandWeak
 }
 
 func earlier(a, b int) bool {

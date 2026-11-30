@@ -16,6 +16,9 @@ func TestSimilarity(t *testing.T) {
 		{"brackets are dropped", "Nirvana (2)", "Nirvana", 1},
 		{"disjoint", "Daft Punk", "Justice", 0},
 		{"empty", "", "Justice", 0},
+		// Tuning candidate: a " - Radio Edit" suffix is not dropped like a
+		// bracketed one, so it lowers the score. Pinned, not endorsed.
+		{"loose title with dash suffix", "One More Time - Radio Edit", "One More Time", 3.0 / 5},
 		{"partial", "Daft Punk", "Daft Punk Tribute", 2.0 / 3},
 		{"diaeresis folded", "Röyksopp", "Royksopp", 1},
 		{"umlaut folded", "Björk", "Bjork", 1},
@@ -81,6 +84,46 @@ func TestRankPrefersEarliestYearAmongEqualScores(t *testing.T) {
 	})
 	if !ok || m.Candidate.Year != 2010 {
 		t.Errorf("Year = %d (ok=%v), want 2010", m.Candidate.Year, ok)
+	}
+}
+
+func TestRankEarliestYearWhenUnknownYearComesFirst(t *testing.T) {
+	q := Query{Artist: "A B", Title: "T"}
+	m, ok := Rank(q, []Candidate{
+		{Artist: "A B", Year: 0},
+		{Artist: "A B", Year: 2005},
+	})
+	if !ok || m.Candidate.Year != 2005 {
+		t.Errorf("Year = %d (ok=%v), want 2005", m.Candidate.Year, ok)
+	}
+}
+
+func TestRankEmptyQueryArtistIsWeak(t *testing.T) {
+	m, ok := Rank(Query{Title: "T"}, []Candidate{{Artist: "Daft Punk", Title: "T"}})
+	if !ok || m.Band != BandWeak {
+		t.Errorf("band = %v (ok=%v), want %v", m.Band, ok, BandWeak)
+	}
+}
+
+func TestBandForBoundaries(t *testing.T) {
+	tests := []struct {
+		name  string
+		score float64
+		want  Band
+	}{
+		{"exactly strong", StrongThreshold, BandStrong},
+		{"just below strong", math.Nextafter(StrongThreshold, 0), BandMedium},
+		{"exactly medium", MediumThreshold, BandMedium},
+		{"just below medium", math.Nextafter(MediumThreshold, 0), BandWeak},
+		{"zero", 0, BandWeak},
+		{"perfect", 1, BandStrong},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := bandFor(tc.score); got != tc.want {
+				t.Errorf("bandFor(%v) = %v, want %v", tc.score, got, tc.want)
+			}
+		})
 	}
 }
 
