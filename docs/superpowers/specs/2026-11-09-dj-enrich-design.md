@@ -1,9 +1,9 @@
 # dj enrich — design
 
 `dj enrich` fills in genre, label and year for tracks in the rekordbox library, using
-Discogs (primary) and MusicBrainz (fallback). It writes ID3 tags to the MP3 files. It
-never writes to `rekordbox.xml`, and it never touches key or BPM (rekordbox analyses
-those).
+Discogs and, when asked with `--musicbrainz`, MusicBrainz as a fallback. It writes ID3
+tags to the MP3 files. It never writes to `rekordbox.xml`, and it never touches key or
+BPM (rekordbox analyses those).
 
 ## Goal
 
@@ -57,7 +57,8 @@ are to be confirmed against those files when writing the plan.)
 1. **Select** tracks whose genre is empty, `Dance`, `Other` or `Music`, or whose label
    or year is missing. Narrow with `--folder` / `--limit`.
 2. **Look up** by artist and title from the file's tags, falling back to the XML fields.
-   Order: cache, then Discogs, then MusicBrainz if Discogs has no usable match.
+   Order: cache, then Discogs. With `--musicbrainz`, MusicBrainz is asked next when
+   Discogs has no usable match; it is not asked by default.
 3. **Score** the best candidate. Strong: marked to apply. Medium: written to the review
    CSV. Weak: skipped.
 4. **Show** a table of old vs new genre, label and year, in the aligned style of
@@ -74,11 +75,20 @@ are to be confirmed against those files when writing the plan.)
 
 ## Flags
 
-`--dry-run`, `--yes`, `--folder`, `--limit`, `--review <csv>`, `--cache <file>`, following
-the conventions of `dj prune` and `dj rename`. `--cache` is the lookup cache; when it is
+`--dry-run`, `--yes`, `--folder`, `--limit`, `--review <csv>`, `--cache <file>`,
+`--musicbrainz`, `--verbose`, following the conventions of `dj prune` and `dj rename`. `--cache` is the lookup cache; when it is
 not given the cache is `enrich-cache.json` next to the `--xml` file, so a rerun from any
 directory reuses it. Discogs token from `DISCOGS_TOKEN`; never stored in the repo or a
 config file.
+
+- `--musicbrainz`: also ask MusicBrainz when Discogs has no usable match. Off by
+  default: in the first real run (2026-11-30) its recording search returned no genres
+  and no tags, so it supplies only a year, and it took 11 to 20 seconds and more to
+  answer each request. A MusicBrainz that stays throttled, or fails two lookups in a
+  row, is not asked again in that run; the run goes on with Discogs.
+- `--verbose`: print a progress line on stderr for every track. Without it there is
+  one line for each track that is looked up, and tracks that needed no lookup are only
+  counted. The table and the totals go to stdout either way.
 
 ## Error handling
 
@@ -115,8 +125,9 @@ config file.
 
 ## Unconfirmed
 
-- Exact Discogs search parameters for track-level lookup and the response fields for
-  styles, label and year: to verify against the API docs during planning.
+- (Confirmed 2026-11-30 against live responses: the Discogs search response fields for
+  styles, label and year, and the MusicBrainz recording search response, which carries
+  no genres and no tags.)
 - Strong/medium/weak threshold values: to tune against real data from a dry run.
 - MusicBrainz request limits (believed 1 request per second, descriptive User-Agent
   required): to verify.
