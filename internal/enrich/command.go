@@ -73,6 +73,11 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
 		return exitStopped
 	}
+	// Found out now, not at the first periodic save, saveEvery lookups in.
+	if err := cache.CheckWritable(); err != nil {
+		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		return exitStopped
+	}
 	ctx, stop := interruptContext(context.Background())
 	defer stop()
 

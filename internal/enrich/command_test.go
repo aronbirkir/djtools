@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -341,6 +342,75 @@ func TestTheCacheDefaultsToSittingNextToTheXML(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "other.json")
 	if code := Run(append(args, "--cache", other), &o, &e, strings.NewReader("")); code != exitOK {
 		t.Errorf("exit %d with --cache: %s", code, e.String())
+	}
+}
+
+func TestRunStopsBeforeAnyLookupWhenTheCacheCannotBeWritten(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a folder this user cannot write to")
+	}
+	t.Setenv(TokenEnv, testToken)
+	dir := t.TempDir()
+	xml := filepath.Join(dir, "rekordbox.xml")
+	// No tracks: this test must never reach a real source.
+	if err := os.WriteFile(xml, []byte(`<DJ_PLAYLISTS><COLLECTION Entries="0"></COLLECTION></DJ_PLAYLISTS>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A cache from an earlier run, in a folder that has since become read-only.
+	locked := filepath.Join(t.TempDir(), "locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(locked, cacheFileName)
+	warm := mustLoad(t, cachePath)
+	warm.Entries[cacheKey(SourceDiscogs, testQuery)] = []Candidate{strongCandidate()}
+	warm.dirty++
+	if err := warm.Save(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+	var o, e bytes.Buffer
+	code := Run([]string{"--dry-run", "--xml", xml, "--music", dir, "--cache", cachePath}, &o, &e, strings.NewReader(""))
+	if code != exitStopped {
+		t.Errorf("exit %d, want %d", code, exitStopped)
+	}
+	if !oneLine(e.String(), ErrCacheWrite.Error()) || !strings.Contains(e.String(), cachePath) {
+		t.Errorf("stderr = %q; want one line with %q and the path %s", e.String(), ErrCacheWrite, cachePath)
+	}
+	if strings.Contains(e.String(), testToken) {
+		t.Errorf("stderr carries the token: %q", e.String())
+	}
+	// It stopped before the XML was read, let alone a track looked up.
+	if o.Len() != 0 {
+		t.Errorf("the run went on past the check:\n%s", o.String())
+	}
+	// The check leaves the existing cache as it was and nothing else behind.
+	if after, err := os.ReadFile(cachePath); err != nil || !bytes.Equal(after, before) {
+		t.Errorf("the cache file changed (err %v)", err)
+	}
+
+	// In a writable folder the check passes, and tidies up after itself.
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.Reset()
+	if code := Run([]string{"--dry-run", "--xml", xml, "--music", dir, "--cache", cachePath}, &o, &e, strings.NewReader("")); code != exitOK {
+		t.Errorf("exit %d in a writable folder: %s", code, e.String())
+	}
+	left, err := os.ReadDir(locked)
+	if err != nil || len(left) != 1 || left[0].Name() != cacheFileName {
+		t.Errorf("the cache folder holds %v (err %v), want only %s", left, err, cacheFileName)
+	}
+	if after, err := os.ReadFile(cachePath); err != nil || !bytes.Equal(after, before) {
+		t.Errorf("the cache file changed (err %v)", err)
 	}
 }
 

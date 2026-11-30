@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode"
 )
@@ -50,6 +51,27 @@ func LoadCache(path string) (*Cache, error) {
 		c.Entries = map[string][]Candidate{}
 	}
 	return c, nil
+}
+
+// CheckWritable reports, as ErrCacheWrite naming the cache file, whether a
+// later Save could not succeed. Save writes a new file in the cache's folder
+// and renames it into place, so this creates and removes a file of its own
+// there; the cache file itself is not opened, let alone truncated.
+func (c *Cache) CheckWritable() error {
+	probe, err := os.CreateTemp(filepath.Dir(c.path), filepath.Base(c.path)+".probe-*")
+	if err != nil {
+		// The probe's random name would only confuse; the cause is enough.
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return fmt.Errorf("%w at %s: %w", ErrCacheWrite, c.path, err)
+	}
+	probe.Close()
+	if err := os.Remove(probe.Name()); err != nil {
+		return fmt.Errorf("%w at %s: %w", ErrCacheWrite, c.path, err)
+	}
+	return nil
 }
 
 // Save writes the cache if anything changed since the last save. The write goes
