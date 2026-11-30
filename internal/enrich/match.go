@@ -173,12 +173,32 @@ func isTrack(q Query, c Candidate) bool {
 	return isSingle(q.Title, c)
 }
 
+// releaseTrackSeparator is what Discogs puts between the tracks of a single
+// that names several: "Daddy Cool / No Women No Cry".
+const releaseTrackSeparator = " / "
+
 // isSingle reports whether c's release carries the title itself, compared as
 // titles are (brackets dropped): the track's own single, not an album or a
-// compilation it is on. A candidate with no release title (MusicBrainz's) is
-// never one.
+// compilation it is on. A single that names several tracks ("A / B", see
+// releaseTrackSeparator) is one when any of them is the title. A candidate with
+// no release title (MusicBrainz's) is never one.
 func isSingle(title string, c Candidate) bool {
-	return c.Release != "" && similarity(title, c.Release) >= StrongThreshold
+	for _, part := range releaseParts(c.Release) {
+		if similarity(title, part) >= StrongThreshold {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseParts is the titles of the tracks a release names, split on
+// releaseTrackSeparator: one for a release with no separator, none for an
+// empty release.
+func releaseParts(release string) []string {
+	if strings.TrimSpace(release) == "" {
+		return nil
+	}
+	return strings.Split(release, releaseTrackSeparator)
 }
 
 // isVersion reports whether c is filed under title with its version kept: the
@@ -186,8 +206,16 @@ func isSingle(title string, c Candidate) bool {
 // words of title's version brackets too. Featuring credits and neutral
 // brackets count on neither side.
 func isVersion(title string, c Candidate) bool {
-	name := firstNonEmpty(c.Release, c.Title)
-	return name != "" && jaccard(versionWords(title), versionWords(name)) >= StrongThreshold
+	parts := releaseParts(c.Release)
+	if len(parts) == 0 && c.Title != "" {
+		parts = []string{c.Title}
+	}
+	for _, part := range parts {
+		if jaccard(versionWords(title), versionWords(part)) >= StrongThreshold {
+			return true
+		}
+	}
+	return false
 }
 
 // versionWords is the word set of a title with its featuring credits and

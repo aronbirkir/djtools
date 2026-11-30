@@ -476,6 +476,37 @@ func TestIsTrack(t *testing.T) {
 	}
 }
 
+// A single that names several tracks ("A / B", how Discogs titles a double
+// A-side) is the track when any of its parts is.
+func TestIsTrackSplitsAMultiTrackRelease(t *testing.T) {
+	join := func(parts ...string) string { return strings.Join(parts, releaseTrackSeparator) }
+	tests := []struct {
+		name, title, release string
+		want                 bool
+	}{
+		{"first part", "Daddy Cool", join("Daddy Cool", "No Women No Cry"), true},
+		{"second part", "No Women No Cry", join("Daddy Cool", "No Women No Cry"), true},
+		{"no part", "Rasputin", join("Daddy Cool", "No Women No Cry"), false},
+		{"punctuated title", "Dr. Love", join("Dr Love", "Let No Man Put Asunder"), true},
+		{"three parts, the last", "Dr. Love", join("Let No Man Put Asunder", "Love Thang", "Dr. Love"), true},
+		{"three parts, the middle", "Love Thang", join("Let No Man Put Asunder", "Love Thang", "Dr. Love"), true},
+		{"a slash with no spaces is not a separator", "Daddy Cool", "Daddy Cool/No Women No Cry", false},
+		{"no separator, as before", "Daddy Cool", "Daddy Cool", true},
+		{"a version query, the matching part", "Andromeda (Bonobo Remix)", join("Andromeda (Bonobo Remix)", "Andromeda (ZHU Remix)"), true},
+		{"a version query, the other part", "Andromeda (ZHU Remix)", join("Andromeda (Bonobo Remix)", "Andromeda (ZHU Remix)"), true},
+		{"a version query, neither part", "Andromeda (Seeb Remix)", join("Andromeda (Bonobo Remix)", "Andromeda (ZHU Remix)"), false},
+		{"a version query, the original only", "Andromeda (Bonobo Remix)", join("Andromeda", "Andromeda (ZHU Remix)"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Candidate{Artist: "A", Release: tc.release}
+			if got := isTrack(Query{Artist: "A", Title: tc.title}, c); got != tc.want {
+				t.Errorf("isTrack(%q, release %q) = %v, want %v", tc.title, tc.release, got, tc.want)
+			}
+		})
+	}
+}
+
 // Among equal scores a release of the track goes before any album, whatever
 // the album's popularity or year; with none, the order is as it was.
 func TestRankPrefersTheReleaseThatIsTheTrack(t *testing.T) {

@@ -656,6 +656,25 @@ func TestBuildBorrowsTheGenreWhenTheChosenReleaseHasNoStyles(t *testing.T) {
 	}
 }
 
+// The live masters of "Boney M" / "Daddy Cool": the original is the Hansa
+// single "Daddy Cool / No Women No Cry", which is the track and not an album,
+// so the match is strong with no note.
+func TestBuildTakesADoubleASideSingleForTheTrack(t *testing.T) {
+	cands, err := parseDiscogs([]byte(boneyMMasters))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := Query{Artist: "Boney M", Title: "Daddy Cool"}
+	p := buildGenre(t, q, cands...)
+	if len(p.Entries) != 1 {
+		t.Fatalf("entries %+v, skipped %v", p.Entries, p.Skipped)
+	}
+	e := p.Entries[0]
+	if e.Band != BandStrong || e.Note != "" || e.New.Genre != "Disco" {
+		t.Errorf("band %s, note %q, genre %q; want %s, no note, the single's genre", e.Band, e.Note, e.New.Genre, BandStrong)
+	}
+}
+
 // buildGenre is Build of the genre alone for one file tagged with q.
 func buildGenre(t *testing.T, q Query, cands ...Candidate) *Plan {
 	t.Helper()
