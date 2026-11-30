@@ -719,3 +719,39 @@ func TestErrThrottledCoversAnOutage(t *testing.T) {
 		t.Errorf("ErrThrottled says %q; want it to cover a service that is %s", ErrThrottled, want)
 	}
 }
+
+// What Run asks: Discogs, then MusicBrainz, each cached by itself in the one
+// cache. Nothing is looked up here, so nothing is sent.
+func TestRunAsksDiscogsThenMusicBrainzEachThroughTheCache(t *testing.T) {
+	cache := mustLoad(t, filepath.Join(t.TempDir(), cacheFileName))
+	chain := realSources(testToken, cache)
+	if got, want := chain.Name(), SourceDiscogs+fallbackNameSeparator+SourceMusicBrainz; got != want {
+		t.Errorf("Name() = %q, want %q", got, want)
+	}
+	if len(chain.Sources) != 2 {
+		t.Fatalf("%d sources in the chain, want 2", len(chain.Sources))
+	}
+	for i, wantName := range []string{SourceDiscogs, SourceMusicBrainz} {
+		cached, ok := chain.Sources[i].(*Cached)
+		if !ok {
+			t.Errorf("source %d (%s) is a %T; want it cached by itself", i, wantName, chain.Sources[i])
+			continue
+		}
+		if cached.Cache != cache || cached.SaveEvery != saveEvery {
+			t.Errorf("%s: not saved to the run's cache every %d lookups", wantName, saveEvery)
+		}
+		if cached.Inner.Name() != wantName {
+			t.Errorf("source %d is %s, want %s", i, cached.Inner.Name(), wantName)
+		}
+	}
+	// The real services, with the token going to Discogs alone.
+	if d, ok := chain.Sources[0].(*Cached).Inner.(*Discogs); !ok || d.BaseURL != discogsBase || d.Token != testToken {
+		t.Errorf("the first source is not the real Discogs with the run's token")
+	}
+	if m, ok := chain.Sources[1].(*Cached).Inner.(*MusicBrainz); !ok || m.BaseURL != mbBase {
+		t.Errorf("the second source is not the real MusicBrainz")
+	}
+	if strings.Contains(chain.Name(), testToken) {
+		t.Error("the chain's name carries the token")
+	}
+}

@@ -81,7 +81,7 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	ctx, stop := interruptContext(context.Background())
 	defer stop()
 
-	src := lookupSource(NewDiscogs(token, ""), NewMusicBrainz(""), cache)
+	src := realSources(token, cache)
 	code := execute(ctx, cfg, src, stdout, stderr, stdin)
 	if err := cache.Save(); err != nil {
 		fmt.Fprintf(stderr, "dj enrich: saving the cache: %v\n", err)
@@ -90,6 +90,12 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		}
 	}
 	return code
+}
+
+// realSources is what Run looks tracks up with: the real Discogs, then the
+// real MusicBrainz, chained and cached by lookupSource.
+func realSources(token string, cache *Cache) *Fallback {
+	return lookupSource(NewDiscogs(token, ""), NewMusicBrainz(""), cache)
 }
 
 // lookupSource is the chain a run asks: primary first, then fallback when

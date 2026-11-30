@@ -138,6 +138,18 @@ func TestLuceneQueryEscapesWhatTheQuerySyntaxWouldRead(t *testing.T) {
 	}
 }
 
+// The characters and operators the Lucene query syntax documents as special,
+// written out: + - && || ! ( ) { } [ ] ^ " ~ * ? : \ /. This list is the
+// external syntax, not a copy of luceneSpecial, so a character dropped from
+// that constant fails here.
+func TestLuceneEscapesEverySpecialCharacterOfTheQuerySyntax(t *testing.T) {
+	const text = `a+b-c&&d||e!f(g)h{i}j[k]l^m"n~o*p?q:r\s/t`
+	const want = `a\+b\-c\&\&d\|\|e\!f\(g\)h\{i\}j\[k\]l\^m\"n\~o\*p\?q\:r\\s\/t`
+	if got := lucene(text); got != want {
+		t.Errorf("lucene(%s) =\n%s\nwant\n%s", text, got, want)
+	}
+}
+
 func TestMusicBrainzRetriesAfter503(t *testing.T) {
 	calls := 0
 	m, slept := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
