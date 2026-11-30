@@ -55,12 +55,24 @@ are to be confirmed against those files when writing the plan.)
 ## Data flow
 
 1. **Select** tracks whose genre is empty, `Dance`, `Other` or `Music`, or whose label
-   or year is missing. Narrow with `--folder` / `--limit`.
+   or year is missing; with `--fields`, only the chosen fields count. Narrow with
+   `--folder` / `--limit`.
 2. **Look up** by artist and title from the file's tags, falling back to the XML fields.
-   Order: cache, then Discogs. With `--musicbrainz`, MusicBrainz is asked next when
-   Discogs has no usable match; it is not asked by default.
-3. **Score** the best candidate. Strong: marked to apply. Medium: written to the review
-   CSV. Weak: skipped.
+   Order: cache, then Discogs. Discogs is searched for masters first and for releases
+   only when the masters have no usable match: a master carries the original's label
+   and year, a release is any one pressing. The title is searched as tagged, without
+   featuring credits, and then, if that finds nothing usable, without its bracketed
+   parts (`(Original Mix)`, `(… Remix)`), so one track takes up to four Discogs
+   requests. With `--musicbrainz`, MusicBrainz is asked next when Discogs has no usable
+   match; it is not asked by default.
+3. **Score** the best candidate. Artist names are compared without connective words
+   (`and`, `&`, `feat`, `the` and the like). Among equally good candidates, those few
+   people own are set aside first (less than a tenth of the most owned), then the
+   earliest year wins. Strong: marked to apply. Medium: written to the review CSV.
+   Weak: skipped. A match found only by leaving a remix or version bracket out of the
+   search describes the original, not the tagged version: it is never strong, goes to
+   the review CSV with a note saying what was left out, and is shown with that note in
+   the table.
 4. **Show** a table of old vs new genre, label and year, in the aligned style of
    `dj rename`.
 5. **Apply** after confirmation, or after the user accepts rows in the review CSV.
@@ -71,12 +83,14 @@ are to be confirmed against those files when writing the plan.)
   it is more specific than the current value. Replace only empty, `Dance`, `Other`,
   `Music`. Any other existing genre is never overwritten.
 - **Label, year:** written only when the field is empty. Existing values are kept.
+- **Remixes and other versions:** values found under the bare title, with a remix or
+  version bracket left out, are never written without review (see Data flow, step 3).
 - Nothing else is changed.
 
 ## Flags
 
 `--dry-run`, `--yes`, `--folder`, `--limit`, `--review <csv>`, `--cache <file>`,
-`--musicbrainz`, `--verbose`, following the conventions of `dj prune` and `dj rename`. `--cache` is the lookup cache; when it is
+`--musicbrainz`, `--verbose`, `--fields`, following the conventions of `dj prune` and `dj rename`. `--cache` is the lookup cache; when it is
 not given the cache is `enrich-cache.json` next to the `--xml` file, so a rerun from any
 directory reuses it. Discogs token from `DISCOGS_TOKEN`; never stored in the repo or a
 config file.
@@ -86,6 +100,15 @@ config file.
   and no tags, so it supplies only a year, and it took 11 to 20 seconds and more to
   answer each request. A MusicBrainz that stays throttled, or fails two lookups in a
   row, is not asked again in that run; the run goes on with Discogs.
+- `--fields`: which of `genre`, `label` and `year` the run works on, as a
+  comma-separated list; the default is all three. The choice decides both which tracks
+  are selected (only those where a chosen field is generic or missing) and what is
+  proposed (only values for the chosen fields; another field is left alone even when
+  empty). `--fields genre` is the run to start with: of the library's 8,648 MP3s, 7,489
+  lack one of the three (6,470 lack a label), but only 3,669 have a generic genre, and
+  the genre is what matters first. The table shows only the columns of the chosen
+  fields, and the first line of output names them. An unknown or empty name is a usage
+  error.
 - `--verbose`: print a progress line on stderr for every track. Without it there is
   one line for each track that is looked up, and tracks that needed no lookup are only
   counted. The table and the totals go to stdout either way.
