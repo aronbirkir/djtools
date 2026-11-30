@@ -39,6 +39,11 @@ type Candidate struct {
 	// Popularity is how many Discogs users own the release (community.have);
 	// 0 when unknown, as it always is for MusicBrainz.
 	Popularity int
+	// Approx is empty for a candidate found under the title as tagged. For one
+	// found only by leaving a remix or version bracket out of the search it
+	// says what was left out ("without (Purple Disco Machine Remix)"): the
+	// candidate then describes the original, not the tagged version.
+	Approx string
 }
 
 // Source looks a track up. No match is a nil slice and a nil error.

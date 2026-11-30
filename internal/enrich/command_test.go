@@ -1107,6 +1107,13 @@ func TestThePaceNoteNamesTheSourcesInUseAndTheirIntervals(t *testing.T) {
 			t.Errorf("note = %q; want one indented line without the token", note)
 		}
 	}
+	// A track can take several requests of a source, and the note says how many.
+	for _, src := range []paced{NewDiscogs(testToken, ""), NewMusicBrainz("")} {
+		pace := src.Pacing()[0]
+		if want := fmt.Sprintf(msgPerTrack, pace.PerTrack); pace.PerTrack < 2 || !strings.Contains(both, pace.Source+" "+fmt.Sprintf(msgPace, pace.Interval)+want) {
+			t.Errorf("the note does not say %s may take %q: %q", pace.Source, want, both)
+		}
+	}
 	// A source that is not paced gets no note.
 	if note := paceNote(&fakeSource{}); note != "" {
 		t.Errorf("an unpaced source got the note %q", note)

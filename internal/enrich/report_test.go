@@ -146,3 +146,52 @@ func TestSummaryCutsLongTrackNames(t *testing.T) {
 		t.Errorf("a name of exactly %d characters must not be cut:\n%s", maxTrackWidth, buf.String())
 	}
 }
+
+// tableHeader is the first line of a summary.
+func tableHeader(t *testing.T, p *Plan) (header, out string) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := Summary(&buf, p); err != nil {
+		t.Fatal(err)
+	}
+	header, _, _ = strings.Cut(buf.String(), "\n")
+	return header, buf.String()
+}
+
+func TestSummaryShowsANoteColumnOnlyWhenAnEntryHasANote(t *testing.T) {
+	plain := Entry{Artist: "A", Title: "Plain", Band: BandStrong, Score: 1, Matched: "A", Source: SourceDiscogs, New: Fields{Label: "L"}}
+	const note = "without (Some Remix)"
+	noted := Entry{Artist: "A", Title: "Noted (Some Remix)", Band: BandMedium, Score: 1, Matched: "A", Source: SourceDiscogs, New: Fields{Label: "L"}, Note: note}
+
+	header, out := tableHeader(t, &Plan{Entries: []Entry{plain}})
+	if strings.Contains(header, columnNote) {
+		t.Errorf("no entry has a note, yet the header has %s:\n%s", columnNote, out)
+	}
+	header, out = tableHeader(t, &Plan{Entries: []Entry{plain, noted}})
+	if !strings.HasSuffix(strings.TrimSpace(header), columnNote) {
+		t.Errorf("want %s as the last column:\n%s", columnNote, out)
+	}
+	if strings.Count(out, note) != 1 {
+		t.Errorf("want the note %q once, on its entry's row:\n%s", note, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, note) && !strings.HasPrefix(line, "A - Noted") {
+			t.Errorf("the note is on the wrong row: %q", line)
+		}
+	}
+
+	// A note comes from a tag: it is made safe and cut like any other cell.
+	long := Entry{Artist: "A", Title: "Long", Band: BandMedium, New: Fields{Label: "L"},
+		Note: "without (\x1b[31mBad\tRemix\n) " + strings.Repeat("ü", 3*maxNoteWidth)}
+	_, out = tableHeader(t, &Plan{Entries: []Entry{long}})
+	if i := strings.IndexFunc(out, func(r rune) bool { return r != '\n' && unicode.IsControl(r) }); i >= 0 {
+		t.Errorf("the note put a control character in the table:\n%q", out)
+	}
+	cut := []rune("without ( [31mBad Remix ) " + strings.Repeat("ü", 3*maxNoteWidth))
+	if want := string(cut[:maxNoteWidth-1]) + ellipsis; !strings.Contains(out, want+"\n") {
+		t.Errorf("want the note cut to %d characters ending in %q:\n%s", maxNoteWidth, ellipsis, out)
+	}
+	if got, want := strings.Count(out, "\n"), 2+2; got != want {
+		t.Errorf("output has %d lines, want %d: the note broke a line\n%s", got, want, out)
+	}
+}

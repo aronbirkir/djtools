@@ -147,37 +147,44 @@ func unescape(s string) string {
 func TestLuceneQueryEscapesWhatTheQuerySyntaxWouldRead(t *testing.T) {
 	q := Query{Artist: `AC/DC + Friends\Foes`, Title: `Say "Hi": Part (One)`}
 	got := luceneQuery(q)
-	want := fmt.Sprintf(`%s:"%s" AND %s:"%s"`,
-		mbFieldRecording, `Say \"Hi\"\: Part \(One\)`,
-		mbFieldArtist, `AC\/DC \+ Friends\\Foes`)
+	want := fmt.Sprintf(mbQueryFormat,
+		mbFieldRecording, `say \"hi\"\: part \(one\)`,
+		mbFieldArtist, `ac\/dc \+ friends\\foes`)
 	if got != want {
 		t.Errorf("luceneQuery =\n%s\nwant\n%s", got, want)
 	}
 
-	// Whatever the text, the two phrases must stay closed: the only unescaped
-	// quotes are the four that delimit them, and unescaping gives the text back.
-	for _, text := range []string{`"`, `\`, `\"`, `a" OR artist:"b`, `x\`, luceneSpecial, "plain words"} {
+	// Whatever the text, the two groups must stay closed: every character of
+	// the query syntax inside them is escaped, and unescaping gives the words
+	// back, in lower case.
+	for _, text := range []string{`"`, `\`, `\"`, `a" OR artist:"b`, `x\`, `a) OR artist:(b`, luceneSpecial, "plain words"} {
 		got := luceneQuery(Query{Artist: text, Title: text})
-		prefix := mbFieldRecording + `:"`
-		middle := `" AND ` + mbFieldArtist + `:"`
+		prefix := mbFieldRecording + ":("
+		middle := ") AND " + mbFieldArtist + ":("
 		rest, ok := strings.CutPrefix(got, prefix)
-		if !ok || !strings.HasSuffix(rest, `"`) {
+		if !ok || !strings.HasSuffix(rest, ")") {
 			t.Errorf("text %q: query %s has lost its shape", text, got)
 			continue
 		}
-		rest = strings.TrimSuffix(rest, `"`)
+		rest = strings.TrimSuffix(rest, ")")
 		half := (len(rest) - len(middle)) / 2
 		if half < 0 || rest[half:half+len(middle)] != middle || rest[:half] != rest[half+len(middle):] {
 			t.Errorf("text %q: query %s has lost its shape", text, got)
 			continue
 		}
 		escaped := rest[:half]
-		if unescape(escaped) != text {
-			t.Errorf("text %q: escaped as %s, which reads back as %q", text, escaped, unescape(escaped))
+		if want := strings.Join(strings.Fields(strings.ToLower(text)), " "); unescape(escaped) != want {
+			t.Errorf("text %q: escaped as %s, which reads back as %q, want %q", text, escaped, unescape(escaped), want)
 		}
-		for i, r := range escaped {
-			if strings.ContainsRune(luceneSpecial, r) && r != '\\' && (i == 0 || escaped[i-1] != '\\') {
+		backslashes := 0
+		for _, r := range escaped {
+			if strings.ContainsRune(luceneSpecial, r) && r != '\\' && backslashes%2 == 0 {
 				t.Errorf("text %q: %q is not escaped in %s", text, r, escaped)
+			}
+			if r == '\\' {
+				backslashes++
+			} else {
+				backslashes = 0
 			}
 		}
 	}
@@ -699,5 +706,76 @@ func TestMusicBrainzRequestTimesOut(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), SourceMusicBrainz) {
 		t.Errorf("err = %v; want it to name the source", err)
+	}
+}
+
+// The query asks for the words of the title and of the artist, not for exact
+// phrases, which found nothing for a title the databases spell another way.
+func TestLuceneQueryGroupsTheWordsOfEachField(t *testing.T) {
+	got := luceneQuery(Query{Artist: "Bee Gees", Title: "Stayin Alive 1977"})
+	want := mbFieldRecording + ":(stayin alive 1977) AND " + mbFieldArtist + ":(bee gees)"
+	if got != want {
+		t.Errorf("luceneQuery =\n%s\nwant\n%s", got, want)
+	}
+	// AND, OR and NOT are operators only in capitals: as words of a title they
+	// are sent in lower case, like every other word.
+	got = luceneQuery(Query{Artist: "A", Title: "Me AND You OR NOT"})
+	if want := mbFieldRecording + ":(me and you or not) AND " + mbFieldArtist + ":(a)"; got != want {
+		t.Errorf("luceneQuery =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// mbVariants answers a query that is one of known with a recording of q, and
+// any other with nothing; it records the queries in order.
+func mbVariants(t *testing.T, q Query, title string, known ...string) (*MusicBrainz, *[]string) {
+	t.Helper()
+	seen := new([]string)
+	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query().Get(mbParamQuery)
+		*seen = append(*seen, query)
+		for _, k := range known {
+			if query == k {
+				fmt.Fprintf(w, `{"recordings":[{"title":%q,"artist-credit":[{"name":%q}],"first-release-date":"1977"}]}`, title, q.Artist)
+				return
+			}
+		}
+		w.Write([]byte(noRecordings))
+	})
+	return m, seen
+}
+
+func TestMusicBrainzTriesTheTitleWithoutItsBrackets(t *testing.T) {
+	const tagged, stripped = "Stayin Alive 1977 (Disco Purrfection Version)", "Stayin Alive 1977"
+	q := Query{Artist: "Bee Gees", Title: tagged}
+	first, second := luceneQuery(q), luceneQuery(Query{Artist: q.Artist, Title: stripped})
+	if first == second {
+		t.Fatal("test is broken: the two variants make one query")
+	}
+
+	m, seen := mbVariants(t, q, stripped, second)
+	cands, err := m.Lookup(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{first, second}; !reflect.DeepEqual(*seen, want) {
+		t.Errorf("queries\n%v\nwant\n%v", *seen, want)
+	}
+	if want := approxPrefix + "(Disco Purrfection Version)"; len(cands) != 1 || cands[0].Approx != want {
+		t.Errorf("candidates %+v; want one, noted %q", cands, want)
+	}
+	if most := m.Pacing()[0].PerTrack; most != maxTitleVariants || len(*seen) > most {
+		t.Errorf("%d requests for one track; Pacing says at most %d, want %d", len(*seen), most, maxTitleVariants)
+	}
+
+	// Found as tagged: one request, no note. No brackets: one request.
+	m, seen = mbVariants(t, q, tagged, first)
+	cands, err = m.Lookup(context.Background(), q)
+	if err != nil || len(cands) != 1 || cands[0].Approx != "" || len(*seen) != 1 {
+		t.Errorf("found as tagged: candidates %+v after %d requests, err %v", cands, len(*seen), err)
+	}
+	bare := Query{Artist: q.Artist, Title: stripped}
+	m, seen = mbVariants(t, bare, stripped)
+	if _, err := m.Lookup(context.Background(), bare); err != nil || !reflect.DeepEqual(*seen, []string{second}) {
+		t.Errorf("no brackets: queries %v, err %v; want only %v", *seen, err, second)
 	}
 }

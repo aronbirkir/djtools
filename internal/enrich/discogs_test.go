@@ -3,9 +3,11 @@ package enrich
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -638,5 +640,137 @@ func TestDiscogsPageSizeIsLargerThanAHandful(t *testing.T) {
 	const firstRunPage = 5
 	if n, err := strconv.Atoi(discogsPerPage); err != nil || n != discogsPageSize || n <= firstRunPage {
 		t.Errorf("%s = %q (page size %d); want the page size, above %d", paramPerPage, discogsPerPage, discogsPageSize, firstRunPage)
+	}
+}
+
+// search is one request as a title-variant test saw it.
+type search struct{ Type, Track string }
+
+// variantDiscogs answers a search whose track is known with a release by
+// artist, and any other with nothing. It records every search in order.
+func variantDiscogs(t *testing.T, artist string, known ...string) (*Discogs, *[]search) {
+	t.Helper()
+	seen := new([]search)
+	d, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
+		s := search{r.URL.Query().Get(paramType), r.URL.Query().Get(paramTrack)}
+		*seen = append(*seen, s)
+		for _, k := range known {
+			if s.Track == k {
+				fmt.Fprintf(w, `{"results":[{"title":%q,"year":"1977","label":["Test Label"],"style":["Disco"]}]}`, artist+" - Some Release")
+				return
+			}
+		}
+		w.Write([]byte(noResults))
+	})
+	return d, seen
+}
+
+// everySearch is the searches a lookup makes when none finds anything: for
+// each title, every search type.
+func everySearch(titles ...string) []search {
+	var all []search
+	for _, title := range titles {
+		for _, typ := range discogsSearchTypes {
+			all = append(all, search{typ, title})
+		}
+	}
+	return all
+}
+
+// "Stayin Alive 1977 (Disco Purrfection Version)" found nothing in the first
+// real run; "Stayin Alive" found 56.
+func TestDiscogsTriesTheTitleWithoutItsBrackets(t *testing.T) {
+	const tagged, stripped = "Stayin Alive 1977 (Disco Purrfection Version)", "Stayin Alive 1977"
+	q := Query{Artist: "Bee Gees", Title: tagged}
+
+	d, seen := variantDiscogs(t, q.Artist, stripped)
+	cands, err := d.Lookup(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As tagged in every search first; then stripped, which the masters answer.
+	want := append(everySearch(tagged), search{typeMaster, stripped})
+	if !reflect.DeepEqual(*seen, want) {
+		t.Errorf("searched\n%v\nwant\n%v", *seen, want)
+	}
+	note := approxPrefix + "(Disco Purrfection Version)"
+	if len(cands) != 1 || cands[0].Approx != note {
+		t.Fatalf("candidates %+v; want one, noted %q", cands, note)
+	}
+
+	// Found as tagged: one request and no note.
+	d, seen = variantDiscogs(t, q.Artist, tagged)
+	cands, err = d.Lookup(context.Background(), q)
+	if err != nil || len(cands) != 1 || cands[0].Approx != "" || len(*seen) != 1 {
+		t.Errorf("found as tagged: candidates %+v after %d requests, err %v; want one with no note after one request", cands, len(*seen), err)
+	}
+
+	// Found nowhere: every variant in every search, and no more.
+	d, seen = variantDiscogs(t, q.Artist)
+	cands, err = d.Lookup(context.Background(), q)
+	if err != nil || len(cands) != 0 || !reflect.DeepEqual(*seen, everySearch(tagged, stripped)) {
+		t.Errorf("found nowhere: candidates %+v, err %v, searched %v; want %v", cands, err, *seen, everySearch(tagged, stripped))
+	}
+	most := d.Pacing()[0].PerTrack
+	if len(*seen) != most || most != len(discogsSearchTypes)*maxTitleVariants {
+		t.Errorf("%d requests for one track; Pacing says at most %d, and that should be %d searches times %d variants",
+			len(*seen), most, len(discogsSearchTypes), maxTitleVariants)
+	}
+}
+
+func TestDiscogsMakesNoMoreRequestsForATitleWithoutBrackets(t *testing.T) {
+	q := Query{Artist: "Bee Gees", Title: "Stayin Alive"}
+	d, seen := variantDiscogs(t, q.Artist)
+	if _, err := d.Lookup(context.Background(), q); err != nil {
+		t.Fatal(err)
+	}
+	if want := everySearch(q.Title); !reflect.DeepEqual(*seen, want) {
+		t.Errorf("searched %v, want %v", *seen, want)
+	}
+}
+
+// buildTagged is buildOne for a file tagged with q.
+func buildTagged(t *testing.T, q Query, src Source) *Plan {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, q.Artist, q.Title, Fields{})
+	p, err := Build(context.Background(), []Track{{Path: path}}, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// What Discogs holds under the bare title describes the original, not the
+// remix: such a match goes to review however well the artist scores.
+func TestARemixFoundWithoutItsBracketIsMediumAndSaysSo(t *testing.T) {
+	q := Query{Artist: "Gorillaz", Title: "Andromeda (feat. D.R.A.M.) (Purple Disco Machine Remix)"}
+	d, seen := variantDiscogs(t, q.Artist, "Andromeda")
+	p := buildTagged(t, q, d)
+	if len(p.Entries) != 1 {
+		t.Fatalf("entries %+v, skipped %v", p.Entries, p.Skipped)
+	}
+	e := p.Entries[0]
+	if e.Score != 1 || bandFor(e.Score) != BandStrong {
+		t.Fatalf("test is broken: the score is %v, which is not strong by itself", e.Score)
+	}
+	if want := approxPrefix + "(Purple Disco Machine Remix)"; e.Band != BandMedium || e.Note != want {
+		t.Errorf("band %s, note %q; want %s and %q", e.Band, e.Note, BandMedium, want)
+	}
+	// The featuring credit is never sent; the remix bracket is, first.
+	if want := append(everySearch("Andromeda (Purple Disco Machine Remix)"), search{typeMaster, "Andromeda"}); !reflect.DeepEqual(*seen, want) {
+		t.Errorf("searched\n%v\nwant\n%v", *seen, want)
+	}
+}
+
+func TestAnOriginalMixFoundWithoutItsBracketStaysStrong(t *testing.T) {
+	q := Query{Artist: "Test Artist", Title: "Bonga (Original Mix)"}
+	d, seen := variantDiscogs(t, q.Artist, "Bonga")
+	p := buildTagged(t, q, d)
+	if len(p.Entries) != 1 || p.Entries[0].Band != BandStrong || p.Entries[0].Note != "" {
+		t.Errorf("entries %+v, skipped %v; want one %s entry with no note", p.Entries, p.Skipped, BandStrong)
+	}
+	if want := append(everySearch(q.Title), search{typeMaster, "Bonga"}); !reflect.DeepEqual(*seen, want) {
+		t.Errorf("searched\n%v\nwant\n%v", *seen, want)
 	}
 }

@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -290,5 +291,88 @@ func TestRankPrefersBetterScoreOverPopularity(t *testing.T) {
 	})
 	if m.Candidate.Label != "right" {
 		t.Errorf("picked %q, want the better score", m.Candidate.Label)
+	}
+}
+
+// Titles from the first real dry run (2026-11-30): every track that found
+// nothing had a bracket in its title.
+func TestTitleVariants(t *testing.T) {
+	plain := func(title string) titleVariant { return titleVariant{Title: title} }
+	tests := []struct {
+		title string
+		want  []titleVariant
+	}{
+		{"Stayin Alive 1977 (Disco Purrfection Version)", []titleVariant{
+			plain("Stayin Alive 1977 (Disco Purrfection Version)"),
+			{Title: "Stayin Alive 1977", Dropped: []string{"(Disco Purrfection Version)"}}}},
+		{"Bonga (Original Mix)", []titleVariant{plain("Bonga (Original Mix)"), plain("Bonga")}},
+		{"Andromeda (feat. D.R.A.M.) (Purple Disco Machine Remix)", []titleVariant{
+			plain("Andromeda (Purple Disco Machine Remix)"),
+			{Title: "Andromeda", Dropped: []string{"(Purple Disco Machine Remix)"}}}},
+		{"Voyage Voyage (France)", []titleVariant{
+			plain("Voyage Voyage (France)"),
+			{Title: "Voyage Voyage", Dropped: []string{"(France)"}}}},
+		{"Track (DJ Pantelis Remix) [Extended Mix]", []titleVariant{
+			plain("Track (DJ Pantelis Remix) [Extended Mix]"),
+			{Title: "Track", Dropped: []string{"(DJ Pantelis Remix)"}}}},
+		{"Track (One Remix) (Another Version)", []titleVariant{
+			plain("Track (One Remix) (Another Version)"),
+			{Title: "Track", Dropped: []string{"(One Remix)", "(Another Version)"}}}},
+		// No brackets: one variant, the title exactly as tagged.
+		{"Latch", []titleVariant{plain("Latch")}},
+		{"  Latch  ", []titleVariant{plain("  Latch  ")}},
+		// A featuring credit is dropped from the first variant, bracketed or not.
+		{"Latch feat. Sam Smith", []titleVariant{plain("Latch")}},
+		{"Latch (Feat. Sam Smith)", []titleVariant{plain("Latch")}},
+		{"Latch [ft. Sam Smith]", []titleVariant{plain("Latch")}},
+		{"Latch featuring Sam Smith (Radio Edit)", []titleVariant{plain("Latch (Radio Edit)"), plain("Latch")}},
+		{"Latch (Some Remix feat. Sam Smith)", []titleVariant{
+			plain("Latch (Some Remix)"),
+			{Title: "Latch", Dropped: []string{"(Some Remix)"}}}},
+		// "feat" inside a word is not a credit.
+		{"Defeat The Featherweight", []titleVariant{plain("Defeat The Featherweight")}},
+		// A title that is all brackets keeps them: there is nothing else to send.
+		{"(Intro)", []titleVariant{plain("(Intro)")}},
+		{"(feat. Somebody)", []titleVariant{plain("(feat. Somebody)")}},
+		{"", []titleVariant{plain("")}},
+	}
+	for _, tc := range tests {
+		got := titleVariants(tc.title)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("titleVariants(%q) =\n%+v\nwant\n%+v", tc.title, got, tc.want)
+		}
+		if len(got) == 0 || len(got) > maxTitleVariants {
+			t.Errorf("titleVariants(%q) has %d variants, want 1 to %d", tc.title, len(got), maxTitleVariants)
+		}
+	}
+}
+
+// Every bracket in the neutral set is dropped without a note, however it is
+// cased or punctuated; a remix beside it still is one.
+func TestNeutralBracketsAreDroppedWithoutANote(t *testing.T) {
+	if len(neutralBrackets) == 0 {
+		t.Fatal("no neutral brackets")
+	}
+	for n := range neutralBrackets {
+		for _, bracket := range []string{"(" + strings.ToUpper(n) + ")", "[" + strings.ReplaceAll(n, " ", "-") + "]"} {
+			got := titleVariants("Track " + bracket)
+			if len(got) != 2 || got[1].Title != "Track" || got[1].Dropped != nil || got[1].approx() != "" {
+				t.Errorf("%s: variants %+v; want %q found without a note", bracket, got, "Track")
+			}
+			got = titleVariants("Track (Somebody Remix) " + bracket)
+			if len(got) != 2 || !reflect.DeepEqual(got[1].Dropped, []string{"(Somebody Remix)"}) {
+				t.Errorf("%s beside a remix: variants %+v; want only the remix noted", bracket, got)
+			}
+		}
+	}
+}
+
+func TestApproxNotesWhatWasDropped(t *testing.T) {
+	v := titleVariants("Andromeda (feat. D.R.A.M.) (Purple Disco Machine Remix)")
+	if got := v[0].approx(); got != "" {
+		t.Errorf("the first variant drops only a featuring credit, yet its note is %q", got)
+	}
+	if got, want := v[len(v)-1].approx(), approxPrefix+"(Purple Disco Machine Remix)"; got != want {
+		t.Errorf("note = %q, want %q", got, want)
 	}
 }

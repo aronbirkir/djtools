@@ -256,3 +256,112 @@ func words(s string, stripBrackets, stripFeaturing bool) []string {
 	}, s)
 	return strings.Fields(s)
 }
+
+// maxTitleVariants is the most forms of one title a source is asked for.
+const maxTitleVariants = 2
+
+// approxPrefix opens the note on a candidate that was found only by leaving
+// brackets out of the search; the brackets left out follow it.
+const approxPrefix = "without "
+
+// neutralBrackets are the bracketed parts of a title that name no other
+// version of the track than the one the databases file it under: leaving one
+// out of a search finds the same recording. They are compared as keyText folds
+// them. A bracket that is only a featuring credit is neutral too (see
+// featuringCredit). Every other bracket ("... Remix", "... Version", a
+// country) names something else, and a match found without it is approximate.
+var neutralBrackets = map[string]bool{
+	"original mix":     true,
+	"original":         true,
+	"original version": true,
+	"extended mix":     true,
+	"extended":         true,
+	"extended version": true,
+	"radio edit":       true,
+	"radio version":    true,
+	"album version":    true,
+	"single version":   true,
+}
+
+var (
+	// featuringCredit matches text that starts with a featuring credit, as the
+	// inside of "(feat. D.R.A.M.)" does.
+	featuringCredit = regexp.MustCompile(`(?i)^\s*(?:(?:feat|ft)\.|(?:feat|ft|featuring)\s)`)
+	// featuringPart is a featuring credit outside brackets, up to the next
+	// bracket or the end; inside a bracket, up to its end.
+	featuringPart = regexp.MustCompile(`(?i)\s(?:(?:feat|ft)\.|(?:feat|ft|featuring)\s)[^()\[\]]*`)
+)
+
+// titleVariant is one form of a tag title to search a source for.
+type titleVariant struct {
+	Title string
+	// Dropped lists, as written, the brackets left out of Title that are not
+	// neutral (see neutralBrackets); nil when there are none.
+	Dropped []string
+}
+
+// approx is the note for a candidate found under this variant (see
+// Candidate.Approx): empty unless a bracket that is not neutral was dropped.
+func (v titleVariant) approx() string {
+	if len(v.Dropped) == 0 {
+		return ""
+	}
+	return approxPrefix + strings.Join(v.Dropped, " ")
+}
+
+// titleVariants derives from a tag title the titles to search for, in the
+// order to try them, at most maxTitleVariants. The databases file a track
+// under its bare title and seldom under what a tag adds in brackets, so a
+// search for "Stayin Alive 1977 (Disco Purrfection Version)" finds nothing.
+//
+// The first is the title as tagged, without featuring credits: "(feat. X)"
+// and "feat. X" name a guest, who belongs to the artist. The second, when it
+// differs, has every bracketed part removed as well, and says which of them
+// were not neutral. A title with no credit and no bracket yields itself alone,
+// unchanged; so does one that would be left empty.
+func titleVariants(title string) []titleVariant {
+	first := bracketed.ReplaceAllStringFunc(title, func(b string) string {
+		if featuringCredit.MatchString(b[1 : len(b)-1]) {
+			return " "
+		}
+		return b
+	})
+	first = featuringPart.ReplaceAllString(first, " ")
+	if first != title {
+		first = tidy(first)
+	}
+	if strings.TrimSpace(first) == "" {
+		first = title
+	}
+	variants := []titleVariant{{Title: first}}
+
+	var dropped []string
+	for _, b := range bracketed.FindAllString(first, -1) {
+		if inner := keyText(b[1 : len(b)-1]); inner != "" && !neutralBrackets[inner] {
+			dropped = append(dropped, b)
+		}
+	}
+	if second := tidy(bracketed.ReplaceAllString(first, " ")); second != "" && second != tidy(first) {
+		variants = append(variants, titleVariant{Title: second, Dropped: dropped})
+	}
+	return variants
+}
+
+// tidy trims s, collapses its whitespace and closes the gap a removed part
+// left before a closing bracket.
+func tidy(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.NewReplacer(" )", ")", " ]", "]").Replace(s)
+}
+
+// noted returns cands with Approx set to approx on each; cands itself when
+// there is nothing to note.
+func noted(cands []Candidate, approx string) []Candidate {
+	if approx == "" {
+		return cands
+	}
+	for i := range cands {
+		cands[i].Approx = approx
+	}
+	return cands
+}

@@ -63,6 +63,9 @@ type Entry struct {
 	Score               float64
 	Source              string
 	Matched             string // the matched candidate's artist, to judge the score by
+	// Note is the candidate's Approx: what was left out of the title to find
+	// it. An entry with a note is never strong.
+	Note string
 }
 
 // Plan is everything one run would do, worked out before any file is touched.
@@ -159,6 +162,7 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(Progre
 			skip(fmt.Sprintf("%s: %.2f (%s)", ReasonWeakMatch, m.Score, whose(m.Candidate)))
 			continue
 		}
+		m.Band = capped(m)
 		add := propose(cur, m.Candidate)
 		if add == (Fields{}) {
 			skip(ReasonNothingToAdd)
@@ -168,10 +172,22 @@ func Build(ctx context.Context, tracks []Track, src Source, progress func(Progre
 			Path: t.Path, Artist: q.Artist, Title: q.Title,
 			Old: cur, File: tags.Fields, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source, Matched: m.Candidate.Artist,
+			Note: m.Candidate.Approx,
 		})
 		report(matchStatus(m))
 	}
 	return p, nil
+}
+
+// capped is the band Build gives a match: Rank's, but never strong for a
+// candidate that was found only by leaving a remix or version bracket out of
+// the search (Candidate.Approx). Its values describe the original, not the
+// tagged version, so however well it scores it has to go to review.
+func capped(m Match) Band {
+	if m.Candidate.Approx != "" && m.Band == BandStrong {
+		return BandMedium
+	}
+	return m.Band
 }
 
 // matchStatus is the progress status of a match that is used: its band and,

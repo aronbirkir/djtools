@@ -575,3 +575,39 @@ func TestBuildReturnsThePartialPlanWhenCancelled(t *testing.T) {
 		}
 	}
 }
+
+// A candidate that was found only by dropping a remix or version bracket is
+// never strong, whatever its score; the band the track is reported with, the
+// one in the plan and the note all say so.
+func TestBuildCapsAnApproximateMatchAtMedium(t *testing.T) {
+	const note = "without (Some Remix)"
+	approx := strongCandidate()
+	approx.Approx = note
+	src := &fakeSource{results: map[Query][]Candidate{testQuery: {approx}}}
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, testArtist, testTitle, Fields{})
+	var seen []Progress
+	p, err := Build(context.Background(), []Track{{Path: path}}, src, func(pr Progress) { seen = append(seen, pr) })
+	if err != nil || len(p.Entries) != 1 {
+		t.Fatalf("err %v, entries %+v, skipped %v", err, p.Entries, p.Skipped)
+	}
+	e := p.Entries[0]
+	if e.Band != BandMedium || e.Note != note || e.Score < StrongThreshold {
+		t.Errorf("band %s, note %q, score %v; want %s with the note, the score still above %v", e.Band, e.Note, e.Score, BandMedium, StrongThreshold)
+	}
+	if len(seen) != 1 || !strings.HasPrefix(seen[0].Status, BandMedium.String()) {
+		t.Errorf("progress %+v; want the status to start with %s", seen, BandMedium)
+	}
+
+	// The same candidate without the note is strong, and a weak one stays weak.
+	p = buildOne(t, Fields{}, &fakeSource{results: map[Query][]Candidate{testQuery: {strongCandidate()}}})
+	if len(p.Entries) != 1 || p.Entries[0].Band != BandStrong || p.Entries[0].Note != "" {
+		t.Errorf("without a note: entries %+v", p.Entries)
+	}
+	weak := approx
+	weak.Artist = "Somebody Else"
+	p = buildOne(t, Fields{}, &fakeSource{results: map[Query][]Candidate{testQuery: {weak}}})
+	if len(p.Entries) != 0 || !hasReason(p.Skipped, ReasonWeakMatch) {
+		t.Errorf("a weak approximate match: entries %+v, skipped %v", p.Entries, p.Skipped)
+	}
+}

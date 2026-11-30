@@ -165,12 +165,21 @@ const (
 	msgPaced = "lookups are paced"
 	// msgNoLookup follows the number of tracks dealt with without a lookup.
 	msgNoLookup = "needed no lookup"
+	// msgPace follows a source's name in the pace note and takes its interval;
+	// msgPerTrack comes straight after, for a source that may make more than
+	// one request for a track, and takes how many.
+	msgPace     = "at about one every %v"
+	msgPerTrack = " and up to %d for one track"
 )
 
 // Pacing is how far apart a source spaces its requests.
 type Pacing struct {
 	Source   string
 	Interval time.Duration
+	// PerTrack is the most requests one track can take: a source tries a
+	// title in more than one form, and Discogs searches more than one type.
+	// 0 or 1 means one.
+	PerTrack int
 }
 
 // paced is a source that spaces its requests, or holds sources that do.
@@ -188,7 +197,11 @@ func paceNote(src Source) string {
 	var parts []string
 	for _, pace := range p.Pacing() {
 		if pace.Interval > 0 {
-			parts = append(parts, fmt.Sprintf("%s at about one every %v", cell(pace.Source), pace.Interval))
+			part := cell(pace.Source) + " " + fmt.Sprintf(msgPace, pace.Interval)
+			if pace.PerTrack > 1 {
+				part += fmt.Sprintf(msgPerTrack, pace.PerTrack)
+			}
+			parts = append(parts, part)
 		}
 	}
 	if len(parts) == 0 {

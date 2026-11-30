@@ -19,6 +19,10 @@ const (
 
 	columnMatched = "MATCHED"
 	columnSource  = "SOURCE"
+	// columnNote is the last column, there only when an entry has a note.
+	columnNote = "NOTE"
+	// maxNoteWidth is the widest the NOTE column gets, cut like TRACK.
+	maxNoteWidth = 50
 
 	// libraryMark follows an old value that the file does not hold: it is the
 	// rekordbox library's. libraryLegend explains it under the table.
@@ -33,12 +37,21 @@ const (
 // they show whether the thresholds sit in the right place. SOURCE is the
 // database the candidate came from. An old value that is the library's rather
 // than the file's carries libraryMark, explained by one line under the table.
-// Every value is
-// passed through cell, so nothing in a tag or an error can break the layout.
+// NOTE is there only when some entry has a note (Entry.Note: what was left out
+// of the title to find the match). Every value is passed through cell, so
+// nothing in a tag or an error can break the layout.
 func Summary(w io.Writer, p *Plan) error {
 	if len(p.Entries) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "TRACK\tMATCH\t"+columnMatched+"\t"+columnSource+"\tGENRE\tLABEL\tYEAR")
+		notes := false
+		for _, e := range p.Entries {
+			notes = notes || e.Note != ""
+		}
+		header := []string{"TRACK", "MATCH", columnMatched, columnSource, "GENRE", "LABEL", "YEAR"}
+		if notes {
+			header = append(header, columnNote)
+		}
+		fmt.Fprintln(tw, strings.Join(header, "\t"))
 		marked := false
 		// field renders one field and notes whether its old value was marked.
 		field := func(old, file, new string) string {
@@ -47,11 +60,17 @@ func Summary(w io.Writer, p *Plan) error {
 			return s
 		}
 		for _, e := range p.Entries {
-			fmt.Fprintf(tw, "%s\t%s %.2f\t%s\t%s\t%s\t%s\t%s\n",
-				truncate(cell(e.Artist+trackSeparator+e.Title), maxTrackWidth), e.Band, e.Score, cell(e.Matched), cell(e.Source),
+			row := []string{
+				truncate(cell(e.Artist+trackSeparator+e.Title), maxTrackWidth),
+				fmt.Sprintf("%s %.2f", e.Band, e.Score), cell(e.Matched), cell(e.Source),
 				field(e.Old.Genre, e.File.Genre, e.New.Genre),
 				field(e.Old.Label, e.File.Label, e.New.Label),
-				field(e.Old.Year, e.File.Year, e.New.Year))
+				field(e.Old.Year, e.File.Year, e.New.Year),
+			}
+			if notes {
+				row = append(row, truncate(cell(e.Note), maxNoteWidth))
+			}
+			fmt.Fprintln(tw, strings.Join(row, "\t"))
 		}
 		if err := tw.Flush(); err != nil {
 			return err

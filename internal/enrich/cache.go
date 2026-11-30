@@ -158,9 +158,11 @@ func (s *Cached) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 }
 
 // cacheKey identifies a lookup: the source, its cache version, and the query.
-// Unlike the matcher's tokens it keeps every word, brackets included, because
-// the source is sent the full title: "Track (Original Mix)" and "Track (Foo
-// Remix)" are different lookups.
+// Unlike the matcher's tokens it keeps every word, brackets included: "Track
+// (Original Mix)" and "Track (Foo Remix)" are different lookups, with different
+// answers (the second is approximate, see Candidate.Approx). A source may make
+// several requests for one query (see titleVariants); the one answer it
+// settles on is what is stored, under the query as tagged.
 func cacheKey(s Source, q Query) string {
 	return s.Name() + keyVersionMark + strconv.Itoa(sourceVersion(s)) +
 		keySeparator + keyText(q.Artist) + keySeparator + keyText(q.Title)

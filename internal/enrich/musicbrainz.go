@@ -42,10 +42,12 @@ const (
 // mbCacheVersion is MusicBrainz's own cache version (see Versioned). Raise it
 // when the query or what parseMusicBrainz makes of a response changes, so that
 // only the MusicBrainz entries are looked up again.
-const mbCacheVersion = 1
+// 2: the query groups terms instead of quoting phrases, and a title is also
+// searched for without its brackets (candidates carry Approx).
+const mbCacheVersion = 2
 
 // luceneSpecial holds the characters the Lucene query syntax gives a meaning
-// to. Each is escaped with a backslash, inside a quoted phrase too.
+// to. Each is escaped with a backslash.
 const luceneSpecial = `\+-&|!(){}[]^"~*?:/`
 
 // MusicBrainz looks tracks up through the MusicBrainz recording search. It needs
@@ -68,17 +70,45 @@ func NewMusicBrainz(baseURL string) *MusicBrainz {
 
 func (m *MusicBrainz) Name() string { return SourceMusicBrainz }
 
-// Pacing is how far apart requests are spaced.
-func (m *MusicBrainz) Pacing() []Pacing { return []Pacing{{Source: m.Name(), Interval: m.Interval}} }
+// Pacing is how far apart requests are spaced, and how many one track can
+// take: one for every title variant.
+func (m *MusicBrainz) Pacing() []Pacing {
+	return []Pacing{{Source: m.Name(), Interval: m.Interval, PerTrack: maxTitleVariants}}
+}
 
 func (m *MusicBrainz) CacheVersion() int { return mbCacheVersion }
 
-// Lookup searches for q. With no artist or no title there is nothing to search
-// for: that is a no-match, and no request is made.
+// Lookup searches for q, trying each of titleVariants(q.Title) in turn, one
+// paced request each, and stopping at the first whose candidates hold a usable
+// match (see usable). Candidates found under a variant that left a remix or
+// version bracket out carry what was left out in Approx. When no variant has a
+// usable match the candidates of all of them are returned together. With no
+// artist or no title there is nothing to search for: that is a no-match, and
+// no request is made.
 func (m *MusicBrainz) Lookup(ctx context.Context, q Query) ([]Candidate, error) {
 	if strings.TrimSpace(queryText(q.Artist)) == "" || strings.TrimSpace(queryText(q.Title)) == "" {
 		return nil, nil
 	}
+	var unusable []Candidate
+	for _, variant := range titleVariants(q.Title) {
+		if strings.TrimSpace(queryText(variant.Title)) == "" {
+			continue
+		}
+		cands, err := m.search(ctx, Query{Artist: q.Artist, Title: variant.Title})
+		if err != nil {
+			return nil, err
+		}
+		cands = noted(cands, variant.approx())
+		if usable(q, cands) {
+			return cands, nil
+		}
+		unusable = append(unusable, cands...)
+	}
+	return unusable, nil
+}
+
+// search makes one search request for q as it stands.
+func (m *MusicBrainz) search(ctx context.Context, q Query) ([]Candidate, error) {
 	v := url.Values{
 		mbParamQuery:  {luceneQuery(q)},
 		mbParamFormat: {mbFormatJSON},
@@ -91,15 +121,32 @@ func (m *MusicBrainz) Lookup(ctx context.Context, q Query) ([]Candidate, error) 
 	return parseMusicBrainz(body, m.Now().Year()+mbYearsAhead)
 }
 
-// luceneQuery asks for recordings with this title by this artist, each as a
-// quoted phrase, after queryText has tidied them.
+// mbQueryFormat is the query: the recording field and its terms, then the
+// artist field and its terms.
+const mbQueryFormat = "%s:(%s) AND %s:(%s)"
+
+// luceneQuery asks for recordings whose title has these words and whose artist
+// has those, after queryText has tidied them: each field's words as a group
+// of terms, "recording:(stayin alive 1977) AND artist:(bee gees)". Quoted
+// phrases, as the query was at first, found nothing for a title the database
+// spells another way.
 func luceneQuery(q Query) string {
-	return fmt.Sprintf(`%s:"%s" AND %s:"%s"`,
-		mbFieldRecording, lucene(queryText(q.Title)), mbFieldArtist, lucene(queryText(q.Artist)))
+	return fmt.Sprintf(mbQueryFormat,
+		mbFieldRecording, luceneTerms(queryText(q.Title)), mbFieldArtist, luceneTerms(queryText(q.Artist)))
+}
+
+// luceneTerms is the words of s as terms of a group: lower-cased, so that a
+// word AND, OR or NOT is a word and not an operator, and each escaped.
+func luceneTerms(s string) string {
+	terms := strings.Fields(strings.ToLower(s))
+	for i, term := range terms {
+		terms[i] = lucene(term)
+	}
+	return strings.Join(terms, " ")
 }
 
 // lucene escapes s for use in a query, so that nothing in a tag can close the
-// phrase it sits in or be read as query syntax.
+// group it sits in or be read as query syntax.
 func lucene(s string) string {
 	var b strings.Builder
 	for _, r := range s {
