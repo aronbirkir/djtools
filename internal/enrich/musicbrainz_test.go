@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -676,12 +677,16 @@ const testTimeout = 5 * time.Millisecond
 
 // newHangingMB is a MusicBrainz whose server never answers: each request is
 // held until the client gives up on it, which it does after testTimeout.
-func newHangingMB(t *testing.T) (*MusicBrainz, *int) {
+//
+// The count of requests is atomic: the client gives up on a request without
+// waiting for its handler, so nothing else orders the handler's write before
+// the test's read.
+func newHangingMB(t *testing.T) (*MusicBrainz, *atomic.Int32) {
 	t.Helper()
-	calls := new(int)
+	calls := new(atomic.Int32)
 	released := make(chan struct{})
 	m, _ := newTestMB(t, func(w http.ResponseWriter, r *http.Request) {
-		*calls++
+		calls.Add(1)
 		select {
 		case <-r.Context().Done():
 		case <-released:
@@ -699,8 +704,8 @@ func TestMusicBrainzRequestTimesOut(t *testing.T) {
 	m, calls := newHangingMB(t)
 	ctx := context.Background()
 	_, err := m.Lookup(ctx, testQuery)
-	if err == nil || *calls != 1 {
-		t.Fatalf("err = %v after %d requests; want an error after one", err, *calls)
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("err = %v after %d requests; want an error after one", err, calls.Load())
 	}
 	if errors.Is(err, ErrThrottled) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 		t.Errorf("err = %v; a timeout is neither throttling nor a cancelled run", err)

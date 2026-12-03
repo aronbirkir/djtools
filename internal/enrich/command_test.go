@@ -592,8 +592,8 @@ func TestAMusicBrainzThatTimesOutIsSwitchedOffAndFailsNoLookup(t *testing.T) {
 			t.Errorf("lookup %d: got %v, %v; want Discogs's no-match and no error", i, got, err)
 		}
 	}
-	if discogs.calls != len(qs) || *mbCalls != maxFallbackFailures {
-		t.Errorf("%d Discogs and %d MusicBrainz requests; want %d and %d", discogs.calls, *mbCalls, len(qs), maxFallbackFailures)
+	if discogs.calls != len(qs) || int(mbCalls.Load()) != maxFallbackFailures {
+		t.Errorf("%d Discogs and %d MusicBrainz requests; want %d and %d", discogs.calls, mbCalls.Load(), len(qs), maxFallbackFailures)
 	}
 	if got := offNames(chain); !reflect.DeepEqual(got, []string{SourceMusicBrainz}) {
 		t.Errorf("switched off %v, want %s", got, SourceMusicBrainz)
