@@ -89,11 +89,16 @@ type Entry struct {
 	Path, Artist, Title string
 	Old                 Fields // the effective current values (see current): the file's or the library's
 	File                Fields // what the file itself holds, as readFile returned it
-	New                 Fields // only the values to write; "" leaves the field alone
-	Band                Band
-	Score               float64
-	Source              string
-	Matched             string // the matched candidate's artist, to judge the score by
+	// Planned is the state the file was in when it was read for the plan: its
+	// own artist and title (Artist and Title above may be the library's), its
+	// size and its modification time. Apply refuses a file in any other
+	// state, and an entry that has none.
+	Planned FileState
+	New     Fields // only the values to write; "" leaves the field alone
+	Band    Band
+	Score   float64
+	Source  string
+	Matched string // the matched candidate's artist, to judge the score by
 	// Note says why the entry needs a look before it is applied: the match is
 	// an album the track is on, not the track's own release (noteAlbumFormat),
 	// or the genre was taken from another candidate (noteBorrowedFormat); both,
@@ -225,7 +230,7 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 			p.Skipped = append(p.Skipped, Skip{Name: shown, Reason: reason, Path: t.Path})
 			report(reason)
 		}
-		tags, err := readFile(t.Path)
+		tags, state, err := readState(t.Path)
 		if err != nil {
 			skip(ReasonUnreadable + ": " + readCause(err))
 			continue
@@ -315,7 +320,7 @@ func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, pro
 		}
 		p.Entries = append(p.Entries, Entry{
 			Path: t.Path, Artist: q.Artist, Title: q.Title,
-			Old: cur, File: tags.Fields, New: add,
+			Old: cur, File: tags.Fields, Planned: state, New: add,
 			Band: m.Band, Score: m.Score, Source: m.Candidate.Source, Matched: m.Candidate.Artist,
 			Note: strings.Join(notes, noteSeparator), OtherStyles: others,
 		})

@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/bogem/id3v2/v2"
 )
@@ -64,23 +65,64 @@ func yearOf(tag *id3v2.Tag) string {
 	return ""
 }
 
+// FileState is what a file was when it was read: enough to tell, later, that
+// the path still holds that file. Artist and Title are the file's own tags,
+// cleaned, never the library's. An entry made from a file carries it
+// (Entry.Planned), and Apply writes only to a file in exactly that state.
+type FileState struct {
+	Artist, Title string
+	Size          int64
+	ModTime       time.Time
+}
+
+// known reports whether s was taken from a file at all: the zero FileState,
+// of an entry made by hand, must never pass for "nothing has changed".
+func (s FileState) known() bool { return !s.ModTime.IsZero() }
+
+// same reports whether s and other are one state.
+func (s FileState) same(other FileState) bool {
+	return s.Artist == other.Artist && s.Title == other.Title &&
+		s.Size == other.Size && s.ModTime.Equal(other.ModTime)
+}
+
 // readFile reads the tags enrich works with, cleaned. It opens the file itself
 // rather than through id3v2.Open, which leaves the file open when parsing fails.
 func readFile(path string) (fileTags, error) {
+	tags, _, err := readState(path)
+	return tags, err
+}
+
+// readState is readFile together with the state the file was read in.
+func readState(path string) (fileTags, FileState, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return fileTags{}, err
+		return fileTags{}, FileState{}, err
 	}
 	defer f.Close()
+	return readOpen(f)
+}
+
+// readOpen reads the tags and the state of f, an open file, from its start.
+// Size and modification time are taken before the tags are read, from the
+// same open file, so they are those of the bytes that were parsed.
+func readOpen(f *os.File) (fileTags, FileState, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return fileTags{}, FileState{}, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fileTags{}, FileState{}, err
+	}
 	tag, err := parseTag(f)
 	if err != nil {
-		return fileTags{}, err
+		return fileTags{}, FileState{}, err
 	}
-	return fileTags{
+	tags := fileTags{
 		Artist: clean(tag.GetTextFrame(frameArtist).Text, false),
 		Title:  clean(tag.GetTextFrame(frameTitle).Text, false),
 		Fields: fieldsOf(tag),
-	}, nil
+	}
+	return tags, FileState{Artist: tags.Artist, Title: tags.Title, Size: info.Size(), ModTime: info.ModTime()}, nil
 }
 
 // clean tidies tag text, which ID3v2.4 may hold as several values joined by

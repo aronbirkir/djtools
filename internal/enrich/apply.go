@@ -5,40 +5,73 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Reasons Apply leaves a file alone. Those marked "detail" are followed by a
 // colon and more. A file that cannot be opened or read is ReasonUnreadable.
 const (
-	// ReasonChanged: the file's tags, or the file itself, are no longer what
-	// the plan was made from.
-	ReasonChanged = "tags changed since the plan was made"
+	// ReasonChanged: the file is not in the state the plan was made from
+	// (Entry.Planned, Entry.File).
+	ReasonChanged = "the file changed since the plan was made"
+	// ReasonNoIdentity: the entry does not say what state the file was in
+	// (Entry.Planned), so there is nothing to tell a change by.
+	ReasonNoIdentity = "the plan does not record what the file was"
 	// ReasonNothingToWrite: the entry proposes no value.
 	ReasonNothingToWrite = "nothing to write"
+	// ReasonInvalidValue: a value to write is not clean text, not a year, or a
+	// genre that readers take for a number. Detail: the field and what is wrong.
+	ReasonInvalidValue = "a value to write is not valid"
 	// ReasonNotRegular: a symbolic link or anything else that is not a plain
 	// file. Writing replaces the file, which would turn a link into a copy.
 	ReasonNotRegular = "not a regular file"
+	// ReasonReadOnly: the file's owner may not write to it.
+	ReasonReadOnly = "the file is read-only"
+	// ReasonNotAudio: the file has no ID3v2 tag at its start and does not start
+	// with an MP3 frame either: not an MP3, empty, or with something before its tag.
+	ReasonNotAudio = "the file starts with neither an ID3 tag nor MPEG audio"
 	// ReasonTagVersion: not ID3v2.3 or ID3v2.4. Detail: the version.
 	ReasonTagVersion = "the ID3 tag's version is not one that can be written"
 	// The three header flags that change how a tag is laid out.
 	ReasonUnsynchronised = "the ID3 tag uses unsynchronisation"
 	ReasonExtendedHeader = "the ID3 tag has an extended header"
 	ReasonFooter         = "the ID3 tag has a footer"
+	// ReasonTagHeader: the tag header has a revision other than 0, the
+	// experimental flag, or a flag its version does not define. Detail: which.
+	ReasonTagHeader = "the ID3 tag's header is not a known one"
 	// ReasonNoFrames: the tag declares a size and holds no frame.
 	ReasonNoFrames = "the ID3 tag has no frames"
 	// ReasonMalformed: the tag's frames do not add up to the tag. Detail: what
 	// is wrong.
 	ReasonMalformed = "the ID3 tag cannot be read whole"
+	// ReasonAmbiguousSizes: the tag's frames add up to the tag in two ways,
+	// with the frame sizes read as ID3v2.3 writes them and as ID3v2.4 does.
+	ReasonAmbiguousSizes = "the ID3 tag's frame sizes can be read in two ways"
+	// ReasonFrameFlags: a frame that is read or replaced is compressed,
+	// encrypted or otherwise not plain text. Detail: the frame.
+	ReasonFrameFlags = "a frame to read is not stored plainly"
+	// ReasonTooLarge: with the new frames the tag would pass the size an ID3
+	// tag can declare.
+	ReasonTooLarge = "the ID3 tag would be larger than a tag can be"
 	// ReasonWriteFailed: the new file could not be written or put in place.
 	// Detail: the cause.
 	ReasonWriteFailed = "cannot write the file"
-	// ReasonNotVerified: the new file, read back before it replaced the old
-	// one, did not hold what was planned.
-	ReasonNotVerified = "the new tag did not read back as planned"
+	// ReasonNotVerified: the new file, checked before it replaced the old one,
+	// was not byte for byte what it should be, or did not read back as
+	// planned. Detail: what differed.
+	ReasonNotVerified = "the new file is not what was planned"
 )
+
+// msgLeftBehind follows a failure's reason when the new file could not be
+// removed either; the file's name comes after it.
+const msgLeftBehind = "and a file was left behind"
 
 // The ID3v2 tag header: "ID3", version, revision, flags, and the size of what
 // follows as four synchsafe (seven-bit) bytes.
@@ -47,7 +80,9 @@ const (
 	tagHeaderLen    = 10
 	frameHeaderLen  = 10
 	frameIDLen      = 4
+	frameSizeLen    = 4
 	versionOffset   = 3
+	revisionOffset  = 4
 	flagsOffset     = 5
 	sizeOffset      = 6
 	maxSynchsafe    = 1<<28 - 1
@@ -58,15 +93,37 @@ const (
 	textUTF16       = 1 // UTF-16 with a byte-order mark
 	textUTF8        = 3 // UTF-8, ID3v2.4 only
 	lastLatin1      = 0xff
+	yearDigits      = 4
+	byteOrderMark   = '\ufeff'
+	ownerWrite      = 0o200
+	compareBuffer   = 128 * 1024
 	tempFilePattern = ".*.dj-enrich.tmp" // after the file's own name
 )
 
-// Flags of the tag header.
+// Flags of the tag header. ID3v2.3 defines the first three, ID3v2.4 the
+// footer too; every other bit is undefined.
 const (
 	tagFlagUnsynchronised byte = 1 << 7
 	tagFlagExtendedHeader byte = 1 << 6
+	tagFlagExperimental   byte = 1 << 5
 	tagFlagFooter         byte = 1 << 4
 )
+
+// A frame header's two flag bytes. The first holds status flags (what to do
+// with the frame when the tag or the file is altered, read-only), which say
+// nothing about how the body is stored. The second holds the format flags:
+// in ID3v2.3 compression (0x80), encryption (0x40) and grouping (0x20); in
+// ID3v2.4 grouping (0x40), compression (0x08), encryption (0x04),
+// unsynchronisation (0x02) and a data length indicator (0x01). Every other
+// bit of it is undefined, and a set one makes the body just as uncertain.
+const (
+	frameStatusOffset = frameIDLen + frameSizeLen
+	frameFormatOffset = frameStatusOffset + 1
+)
+
+// removeTemp removes the new file of a write that failed. It is a variable so
+// that a test can make the removal fail.
+var removeTemp = os.Remove
 
 // ApplyResult is what Apply did. A failed entry leaves its file as it was.
 type ApplyResult struct {
@@ -85,9 +142,14 @@ type ApplyResult struct {
 // Frames of the fields being written are left out, new ones are put first, and
 // everything else, padding included, is copied as the bytes it was.
 //
-// A tag is refused, with one of the Reason constants, when its layout is not
-// certain: see checkedTag and frameSpans. The new file is written beside the
-// old one, synced, read back with readFile and only then renamed over it.
+// For one entry, in this order: the values must be fit to write (checkValues);
+// the file and its tag must be ones whose layout is certain (inspect, which
+// WriteRefusal runs alone); the file must be in the state it was planned from
+// (Entry.Planned and Entry.File); and the new file, written beside the old
+// one and synced, must be byte for byte what it should be and read back as
+// planned (verifyWritten) before it is renamed over the old one. Whenever one
+// of these does not hold the entry fails with one of the Reason constants. A
+// refusal costs a file its enrichment; a wrong write costs the file.
 func Apply(entries []Entry) *ApplyResult {
 	res := &ApplyResult{}
 	for _, e := range entries {
@@ -98,6 +160,21 @@ func Apply(entries []Entry) *ApplyResult {
 		res.Written++
 	}
 	return res
+}
+
+// WriteRefusal is the reason Apply would refuse to write to the file at path
+// whatever the entry, or "" when there is none: the checks of the file and of
+// its tag's layout that Apply makes before it writes (inspect). It reads the
+// file's tag and writes nothing. It does not say that a write would succeed:
+// what Apply checks against an entry (its values, and that the file is still
+// the one planned) and the write itself come after.
+func WriteRefusal(path string) string {
+	in, err := inspect(path)
+	if err != nil {
+		return err.Error()
+	}
+	in.src.Close()
+	return ""
 }
 
 // refusal is an error made of a reason and, optionally, its detail.
@@ -112,54 +189,41 @@ func applyOne(e Entry) error {
 	if e.New == (Fields{}) {
 		return refusal(ReasonNothingToWrite)
 	}
-	info, err := os.Lstat(e.Path)
-	if err != nil {
-		return refusal(ReasonUnreadable, readCause(err))
+	if err := checkValues(e.New); err != nil {
+		return err
 	}
-	if !info.Mode().IsRegular() {
-		return refusal(ReasonNotRegular)
-	}
-	src, err := os.Open(e.Path)
-	if err != nil {
-		return refusal(ReasonUnreadable, readCause(err))
-	}
-	defer src.Close()
-	opened, err := src.Stat()
-	if err != nil {
-		return refusal(ReasonUnreadable, readCause(err))
-	}
-
-	old, err := checkedTag(src, opened.Size())
+	in, err := inspect(e.Path)
 	if err != nil {
 		return err
 	}
-	frames, err := frameSpans(old.body, old.version)
-	if err != nil {
-		return err
-	}
-	if len(old.body) > 0 && len(frames) == 0 {
-		return refusal(ReasonNoFrames)
-	}
+	defer in.src.Close()
 
-	// The plan may be minutes or hours old, and rekordbox may have written the
-	// file in between. This is the reading the plan was made from (readFile),
-	// compared with what the file held then, never with Entry.Old, which may
-	// be the library's value.
-	before, err := readFile(e.Path)
-	if err != nil {
-		return refusal(ReasonUnreadable, readCause(err))
+	// The plan may be minutes or hours old, and rekordbox, or the owner, may
+	// have written the file or put another in its place since. The file must
+	// be what planning read: the same size and modification time, the same
+	// artist and title in its own tag, and the same three fields, all read
+	// here the way planning read them (readOpen) from the file that is open.
+	// Entry.Old, Entry.Artist and Entry.Title are not asked: they may hold
+	// the library's values. An entry that records no state is not taken to
+	// match a file by having nothing to compare.
+	if !e.Planned.known() {
+		return refusal(ReasonNoIdentity)
 	}
-	if before.Fields != e.File {
+	before, state, err := readOpen(in.src)
+	if err != nil {
+		return refusal(ReasonUnreadable, cause(err))
+	}
+	if !state.same(e.Planned) || before.Fields != e.File {
 		return refusal(ReasonChanged)
 	}
 	want := before
 	want.Fields = overlay(before.Fields, e.New)
 
-	tag, err := rebuilt(old, frames, e.New)
+	tag, err := rebuilt(in.tag, in.frames, e.New)
 	if err != nil {
 		return err
 	}
-	return replaceFile(e.Path, src, opened, old.size, tag, want)
+	return replaceFile(e.Path, in.src, in.info, in.tag.size, tag, want)
 }
 
 // overlay is old with every value of add that is not empty put over it.
@@ -171,6 +235,121 @@ func overlay(old, add Fields) Fields {
 	}
 }
 
+// checkValues refuses (ReasonInvalidValue) values that must not go into a
+// tag. Every value has to be clean text (see uncleanText). A year has to be
+// exactly yearDigits ASCII digits and not all zeros, which is what both year
+// frames hold and what reads back as a year. A genre must not start with "("
+// or be all digits: readers take "(17)" and "17" for a place in the ID3v1
+// genre list and show another genre.
+func checkValues(add Fields) error {
+	for _, f := range []struct{ name, value string }{
+		{fieldGenre, add.Genre}, {fieldLabel, add.Label}, {fieldYear, add.Year},
+	} {
+		if f.value == "" {
+			continue
+		}
+		if why := uncleanText(f.value); why != "" {
+			return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q %s", f.name, f.value, why))
+		}
+	}
+	if y := add.Year; y != "" && (len(y) != yearDigits || !allDigits(y) || strings.Trim(y, "0") == "") {
+		return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q is not a year of %d digits", fieldYear, y, yearDigits))
+	}
+	if g := add.Genre; g != "" && (strings.HasPrefix(g, "(") || allDigits(g)) {
+		return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q would be read as a number of the ID3v1 genre list", fieldGenre, g))
+	}
+	return nil
+}
+
+// uncleanText says what is wrong with s as a value to write, or "" when
+// nothing is: it must be valid UTF-8, hold no control character (C0, DEL, C1;
+// a NUL would split it into two values), no byte-order mark and no
+// replacement character (the trace of a decoding that went wrong), and have
+// no white space at either end, which leaves out a value of white space only.
+func uncleanText(s string) string {
+	if !utf8.ValidString(s) {
+		return "is not valid UTF-8"
+	}
+	for _, r := range s {
+		switch {
+		case unicode.IsControl(r):
+			return "holds a control character"
+		case r == byteOrderMark:
+			return "holds a byte-order mark"
+		case r == utf8.RuneError:
+			return "holds a replacement character"
+		}
+	}
+	if strings.TrimSpace(s) != s {
+		return "starts or ends with white space"
+	}
+	return ""
+}
+
+// allDigits reports whether s is ASCII digits and nothing else.
+func allDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// inspected is a file found fit to write to: open, with its tag read.
+type inspected struct {
+	src    *os.File    // open for reading; the caller closes it
+	info   os.FileInfo // of src, as it was opened
+	tag    rawTag
+	frames []span
+}
+
+// inspect opens the file at path and makes every check that does not depend
+// on an entry: the file is a regular one its owner may write, and its tag, if
+// it has one, is laid out in a way that is certain (checkedTag, checkedFrames).
+// It writes nothing. On an error, a refusal, nothing is left open.
+func inspect(path string) (*inspected, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, refusal(ReasonUnreadable, cause(err))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, refusal(ReasonNotRegular)
+	}
+	// Replacing a file takes the folder's permission, not the file's, so a
+	// read-only file would be replaced like any other. Read-only is how a
+	// file is marked "leave alone".
+	if info.Mode().Perm()&ownerWrite == 0 {
+		return nil, refusal(ReasonReadOnly)
+	}
+	src, err := os.Open(path)
+	if err != nil {
+		return nil, refusal(ReasonUnreadable, cause(err))
+	}
+	in, err := inspectOpen(src)
+	if err != nil {
+		src.Close()
+		return nil, err
+	}
+	return in, nil
+}
+
+func inspectOpen(src *os.File) (*inspected, error) {
+	info, err := src.Stat()
+	if err != nil {
+		return nil, refusal(ReasonUnreadable, cause(err))
+	}
+	tag, err := checkedTag(src, info.Size())
+	if err != nil {
+		return nil, err
+	}
+	frames, err := checkedFrames(tag)
+	if err != nil {
+		return nil, err
+	}
+	return &inspected{src: src, info: info, tag: tag, frames: frames}, nil
+}
+
 // rawTag is a file's ID3v2 tag as bytes.
 type rawTag struct {
 	version byte
@@ -179,33 +358,52 @@ type rawTag struct {
 	size    int64  // how much of the file the tag takes: 0 with no tag
 }
 
-// checkedTag reads the tag at the start of f, a file of fileSize bytes. A file
-// that does not start with a tag has none: it gets a new one. It refuses the
-// tags whose bytes are not laid out as plain frames one after another:
-// versions other than 2.3 and 2.4, and the unsynchronisation, extended-header
-// and footer flags.
+// checkedTag reads the tag at the start of f, a file of fileSize bytes.
+//
+// A file that does not start with a tag gets a new one, but only when it
+// starts as an MP3 does (startsWithMPEGAudio); otherwise it is refused
+// (ReasonNotAudio). That keeps a tag off a WAV or MP4 file with an .mp3 name,
+// off an empty file, and off a file whose tag comes after some junk, which
+// would end up with two.
+//
+// A tag is refused when its header says its bytes are not plain frames one
+// after another, or says something this code does not know the meaning of:
+// a version other than 2.3 and 2.4, a revision other than 0, and every flag,
+// since even the experimental one means the layout may be another.
 func checkedTag(f *os.File, fileSize int64) (rawTag, error) {
 	header := make([]byte, tagHeaderLen)
-	if _, err := io.ReadFull(f, header); err != nil {
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return rawTag{version: newTagVersion}, nil
-		}
-		return rawTag{}, refusal(ReasonUnreadable, readCause(err))
+	n, err := io.ReadFull(f, header)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return rawTag{}, refusal(ReasonUnreadable, cause(err))
 	}
-	if !bytes.HasPrefix(header, []byte(id3Marker)) {
+	header = header[:n]
+	if n < tagHeaderLen || !bytes.HasPrefix(header, []byte(id3Marker)) {
+		if !startsWithMPEGAudio(header) {
+			return rawTag{}, refusal(ReasonNotAudio)
+		}
 		return rawTag{version: newTagVersion}, nil
 	}
 	version := header[versionOffset]
 	if version != 3 && version != 4 {
 		return rawTag{}, refusal(ReasonTagVersion, "ID3v2.", version)
 	}
+	known := tagFlagUnsynchronised | tagFlagExtendedHeader | tagFlagExperimental
+	if version == 4 {
+		known |= tagFlagFooter
+	}
 	switch flags := header[flagsOffset]; {
+	case header[revisionOffset] != 0:
+		return rawTag{}, refusal(ReasonTagHeader, "revision ", header[revisionOffset])
+	case flags&^known != 0:
+		return rawTag{}, refusal(ReasonTagHeader, fmt.Sprintf("flags %#02x", flags))
 	case flags&tagFlagUnsynchronised != 0:
 		return rawTag{}, refusal(ReasonUnsynchronised)
 	case flags&tagFlagExtendedHeader != 0:
 		return rawTag{}, refusal(ReasonExtendedHeader)
 	case flags&tagFlagFooter != 0:
 		return rawTag{}, refusal(ReasonFooter)
+	case flags&tagFlagExperimental != 0:
+		return rawTag{}, refusal(ReasonTagHeader, "the experimental flag")
 	}
 	size, ok := synchsafe(header[sizeOffset:])
 	if !ok {
@@ -216,14 +414,39 @@ func checkedTag(f *os.File, fileSize int64) (rawTag, error) {
 	}
 	body := make([]byte, size)
 	if _, err := io.ReadFull(f, body); err != nil {
-		return rawTag{}, refusal(ReasonUnreadable, readCause(err))
+		return rawTag{}, refusal(ReasonUnreadable, cause(err))
 	}
 	return rawTag{version: version, header: header, body: body, size: int64(tagHeaderLen + size)}, nil
 }
 
+// startsWithMPEGAudio reports whether b starts with the header of an MP3
+// frame, as an MP3 with no tag does: eleven sync bits, a version that is not
+// the reserved one, layer III, and a bitrate and a sample rate that are real
+// ones. Layers I and II are MPEG audio too, but not MP3, and with them text in
+// UTF-16 (FF FE, then a letter) would pass. The "free" bitrate (0) is not
+// accepted either: no MP3 in practice has it.
+func startsWithMPEGAudio(b []byte) bool {
+	const (
+		headerLen       = 4
+		syncBits        = 0xe0 // the top three bits of the second byte
+		reservedVersion = 1
+		layerIII        = 1
+		freeBitrate     = 0
+		badBitrate      = 0xf
+		reservedRate    = 3
+	)
+	if len(b) < headerLen || b[0] != 0xff || b[1]&syncBits != syncBits {
+		return false
+	}
+	version, layer := b[1]>>3&3, b[1]>>1&3
+	bitrate, rate := b[2]>>4, b[2]>>2&3
+	return version != reservedVersion && layer == layerIII &&
+		bitrate != freeBitrate && bitrate != badBitrate && rate != reservedRate
+}
+
 // synchsafe reads four seven-bit bytes; ok is false when one has its top bit set.
 func synchsafe(b []byte) (n int, ok bool) {
-	for _, x := range b[:4] {
+	for _, x := range b[:frameSizeLen] {
 		if x&synchsafeBit != 0 {
 			return 0, false
 		}
@@ -236,24 +459,77 @@ func putSynchsafe(n int) []byte {
 	return []byte{byte(n >> 21 & 0x7f), byte(n >> 14 & 0x7f), byte(n >> 7 & 0x7f), byte(n & 0x7f)}
 }
 
-// span is one frame's place in a tag's body, header included.
+// span is one frame's place in a tag's body, header included, and the second
+// of its two flag bytes (see frameFormatOffset).
 type span struct {
 	id         string
 	start, end int
+	format     byte
 }
 
-// frameSpans finds every frame of a tag's body by its header, and refuses the
+// checkedFrames finds the frames of a tag and refuses the tag unless they are
+// certain:
+//
+//   - they account for the whole tag (frameSpans), or ReasonMalformed;
+//   - read with the frame sizes in the other version's form, they are not
+//     another set of frames to read or replace, or ReasonAmbiguousSizes. Old
+//     iTunes versions wrote plain sizes into ID3v2.4 tags, and other writers
+//     synchsafe sizes into ID3v2.3 tags. Such a tag nearly always fails the
+//     first check, since a size read wrongly ends a frame in the middle of
+//     the next. But the bytes there may happen to read as a frame, and then a
+//     "frame" to replace could be bytes inside a frame to keep, or a frame to
+//     replace could go unseen inside another. So the tag is walked both ways,
+//     and when both walks work out they must find the same readFrames frames
+//     in the same places. Where they differ over other frames only, it does
+//     not matter which is right: those bytes are copied as they are, however
+//     they divide into frames. That is common and harmless: a last frame of
+//     128 bytes or more, read in the other form, is larger and ends in the
+//     padding;
+//   - a tag that declares a size holds at least one, or ReasonNoFrames;
+//   - none of the frames that are read and replaced (readFrames) has a format
+//     flag, or ReasonFrameFlags: such a frame is compressed, encrypted or
+//     carries extra bytes before its text, so planning did not read what it
+//     holds. Other frames may have any flags: they are copied, not read.
+func checkedFrames(tag rawTag) ([]span, error) {
+	frames, err := frameSpans(tag.body, tag.version == 4)
+	if err != nil {
+		return nil, err
+	}
+	if other, err := frameSpans(tag.body, tag.version != 4); err == nil && !slices.Equal(readSpans(frames), readSpans(other)) {
+		return nil, refusal(ReasonAmbiguousSizes)
+	}
+	if len(tag.body) > 0 && len(frames) == 0 {
+		return nil, refusal(ReasonNoFrames)
+	}
+	for _, f := range frames {
+		if f.format != 0 && slices.Contains(readFrames, f.id) {
+			return nil, refusal(ReasonFrameFlags, fmt.Sprintf("%s has format flags %#02x", f.id, f.format))
+		}
+	}
+	return frames, nil
+}
+
+// readSpans is the frames among spans that are read or replaced (readFrames).
+func readSpans(spans []span) []span {
+	var read []span
+	for _, f := range spans {
+		if slices.Contains(readFrames, f.id) {
+			read = append(read, f)
+		}
+	}
+	return read
+}
+
+// frameSpans finds every frame of a tag's body by its header, reading the
+// sizes as synchsafe (ID3v2.4) or plain (ID3v2.3) numbers, and refuses the
 // body (ReasonMalformed) unless the frames account for all of it: each has an
 // ID of capitals and digits and a size above zero, each ends inside the tag,
 // and what follows the last is padding of zero bytes and nothing else.
 //
-// That is what tells a tag apart from one whose sizes are written in the other
-// version's form (a v2.4 tag with plain sizes, as old iTunes versions wrote):
-// read wrongly, a frame ends in the middle of the next, where there is neither
-// a frame ID nor padding. The id3v2 library stops at such a place without an
-// error, and a frame of no size ends its reading too, so in both cases
-// planning has not seen the whole tag.
-func frameSpans(body []byte, version byte) ([]span, error) {
+// The id3v2 library stops reading at a frame of no size and at a size that is
+// not valid, without an error, so in both cases planning has not seen the
+// whole tag.
+func frameSpans(body []byte, synchsafeSizes bool) ([]span, error) {
 	var spans []span
 	pos := 0
 	for len(body)-pos >= frameHeaderLen && body[pos] != 0 {
@@ -261,7 +537,7 @@ func frameSpans(body []byte, version byte) ([]span, error) {
 		if !isFrameID(id) {
 			return nil, refusal(ReasonMalformed, fmt.Sprintf("no frame where one should start, at byte %d of the tag", tagHeaderLen+pos))
 		}
-		size, ok := frameSize(body[pos+frameIDLen:], version)
+		size, ok := frameSize(body[pos+frameIDLen:], synchsafeSizes)
 		if !ok {
 			return nil, refusal(ReasonMalformed, fmt.Sprintf("the size of frame %s is not valid", id))
 		}
@@ -272,7 +548,7 @@ func frameSpans(body []byte, version byte) ([]span, error) {
 		if end > len(body) {
 			return nil, refusal(ReasonMalformed, fmt.Sprintf("frame %s runs past the end of the tag", id))
 		}
-		spans = append(spans, span{id: string(id), start: pos, end: end})
+		spans = append(spans, span{id: string(id), start: pos, end: end, format: body[pos+frameFormatOffset]})
 		pos = end
 	}
 	if len(bytes.Trim(body[pos:], "\x00")) > 0 {
@@ -290,10 +566,10 @@ func isFrameID(id []byte) bool {
 	return true
 }
 
-// frameSize reads a frame's size: synchsafe in ID3v2.4, a plain 32-bit number
-// in ID3v2.3.
-func frameSize(b []byte, version byte) (int, bool) {
-	if version == 4 {
+// frameSize reads a frame's size: synchsafe as ID3v2.4 writes it, or a plain
+// 32-bit number as ID3v2.3 does.
+func frameSize(b []byte, synchsafeSizes bool) (int, bool) {
+	if synchsafeSizes {
 		return synchsafe(b)
 	}
 	return int(b[0])<<24 | int(b[1])<<16 | int(b[2])<<8 | int(b[3]), true
@@ -314,6 +590,11 @@ func yearFrame(version byte) string {
 // version's own (yearFrame). The original-release frames are not the year
 // being written and stay. Everything else stays where it was, byte for byte,
 // padding included.
+//
+// That goes for frames flagged "discard this frame when the tag is altered"
+// too. The flag is for frames that describe the rest of the tag; the frames
+// that carry it in practice are ones a player wrote for itself, and losing
+// them without a word is worse than keeping one that may be stale.
 func rebuilt(old rawTag, frames []span, add Fields) ([]byte, error) {
 	var fresh []byte
 	replaced := map[string]bool{}
@@ -330,6 +611,7 @@ func rebuilt(old rawTag, frames []span, add Fields) ([]byte, error) {
 	put(FrameLabel, add.Label, FrameLabel)
 	put(yearFrame(old.version), add.Year, frameYear, frameRecordingTime)
 
+	// The old body with the replaced frames cut out of it.
 	body := fresh
 	kept := 0
 	for _, f := range frames {
@@ -340,11 +622,27 @@ func rebuilt(old rawTag, frames []span, add Fields) ([]byte, error) {
 	}
 	body = append(body, old.body[kept:]...)
 	if len(body) > maxSynchsafe {
-		return nil, refusal(ReasonWriteFailed, "the tag would be larger than ID3 allows")
+		return nil, refusal(ReasonTooLarge)
 	}
 
-	// The old header's revision and remaining flags are kept; only the size
-	// is new.
+	// The same worked out the other way round, frame by frame: every frame
+	// that stays, then what follows the last frame. The two must agree, or
+	// something here cut where no frame ends.
+	var check []byte
+	end := 0
+	for _, f := range frames {
+		if !replaced[f.id] {
+			check = append(check, old.body[f.start:f.end]...)
+		}
+		end = f.end
+	}
+	check = append(check, old.body[end:]...)
+	if !bytes.Equal(body[len(fresh):], check) {
+		return nil, refusal(ReasonNotVerified, "the frames kept are not the old frames less the ones replaced")
+	}
+
+	// The old header is kept but for its size. checkedTag let through only a
+	// revision of 0 and no flags, which is what a new tag's header has too.
 	header := []byte{id3Marker[0], id3Marker[1], id3Marker[2], old.version, 0, 0}
 	if old.header != nil {
 		header = append([]byte(nil), old.header[:sizeOffset]...)
@@ -392,19 +690,30 @@ func isLatin1(s string) bool {
 	return true
 }
 
+// cause is an error's text without the paths that file errors carry: the
+// failure is listed under the file's name already.
+func cause(err error) string {
+	var link *os.LinkError
+	if errors.As(err, &link) {
+		return link.Err.Error()
+	}
+	return readCause(err)
+}
+
 // replaceFile puts tag in place of the first oldTagSize bytes of the file at
 // path, which is open as src and was opened in the state opened. The new file
 // is made beside the old one under a name of its own, synced and closed with
-// every error checked, and read back: it must hold want. Only then is it
-// renamed over the old file, and only if that is still the file that was
-// opened, unchanged. Until the rename the old file is not written to at all,
-// and on any failure the new one is removed.
+// every error checked, and verified (verifyWritten). Only then is it renamed
+// over the old file, and only if that is still the file that was opened,
+// unchanged. Until the rename the old file is not written to at all. On any
+// failure the new file is removed; when that fails too, the reason says so
+// and names the file left behind.
 //
-// What it does not keep: the file's owner, extended attributes (Finder tags
-// among them) and modification time are the new file's. A hard link to the old
-// file keeps the old content.
+// What it does not keep: the file's owner, creation time, access control list
+// and extended attributes (Finder tags among them) are the new file's, and so
+// is the modification time. A hard link to the old file keeps the old content.
 func replaceFile(path string, src *os.File, opened os.FileInfo, oldTagSize int64, tag []byte, want fileTags) (err error) {
-	failed := func(err error) error { return refusal(ReasonWriteFailed, readCause(err)) }
+	failed := func(err error) error { return refusal(ReasonWriteFailed, cause(err)) }
 
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+tempFilePattern)
 	if err != nil {
@@ -415,8 +724,11 @@ func replaceFile(path string, src *os.File, opened os.FileInfo, oldTagSize int64
 		if !closed {
 			tmp.Close()
 		}
-		if err != nil {
-			os.Remove(tmp.Name())
+		if err == nil {
+			return
+		}
+		if rmErr := removeTemp(tmp.Name()); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			err = fmt.Errorf("%v; %s: %s", err, msgLeftBehind, filepath.Base(tmp.Name()))
 		}
 	}()
 
@@ -426,12 +738,8 @@ func replaceFile(path string, src *os.File, opened os.FileInfo, oldTagSize int64
 	if _, err := src.Seek(oldTagSize, io.SeekStart); err != nil {
 		return failed(err)
 	}
-	audio, err := io.Copy(tmp, src)
-	if err != nil {
+	if _, err := io.Copy(tmp, src); err != nil {
 		return failed(err)
-	}
-	if audio != opened.Size()-oldTagSize {
-		return refusal(ReasonChanged)
 	}
 	if err := tmp.Chmod(opened.Mode().Perm()); err != nil {
 		return failed(err)
@@ -443,13 +751,8 @@ func replaceFile(path string, src *os.File, opened os.FileInfo, oldTagSize int64
 	if err := tmp.Close(); err != nil {
 		return failed(err)
 	}
-
-	got, err := readFile(tmp.Name())
-	if err != nil {
-		return refusal(ReasonNotVerified, readCause(err))
-	}
-	if got != want {
-		return refusal(ReasonNotVerified, fmt.Sprintf("read %+v, planned %+v", got.Fields, want.Fields))
+	if err := verifyWritten(tmp.Name(), tag, src, oldTagSize, opened.Size(), want); err != nil {
+		return err
 	}
 
 	now, err := os.Lstat(path)
@@ -463,4 +766,72 @@ func replaceFile(path string, src *os.File, opened os.FileInfo, oldTagSize int64
 		return failed(err)
 	}
 	return nil
+}
+
+// verifyWritten checks the new file at tmp before it may replace the old one,
+// which is open as src and was oldSize bytes with a tag of oldTagSize. The
+// new file must be exactly tag followed by the old file's bytes after its
+// tag: the same length, and every byte the same, read from the new file and
+// compared with tag and with src. Then its tags, read the way planning reads
+// them, must be want. Any difference is ReasonNotVerified.
+//
+// The second check alone would pass a file with damaged artwork or audio; the
+// first alone would pass a tag that readers do not read as intended.
+func verifyWritten(tmp string, tag []byte, src *os.File, oldTagSize, oldSize int64, want fileTags) error {
+	differs := func(what string) error { return refusal(ReasonNotVerified, what) }
+
+	f, err := os.Open(tmp)
+	if err != nil {
+		return differs(cause(err))
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return differs(cause(err))
+	}
+	if wantSize := int64(len(tag)) + oldSize - oldTagSize; info.Size() != wantSize {
+		return differs(fmt.Sprintf("it is %d bytes, not %d", info.Size(), wantSize))
+	}
+	if same, err := sameBytes(f, bytes.NewReader(tag), int64(len(tag))); err != nil {
+		return differs(cause(err))
+	} else if !same {
+		return differs("its tag is not the one that was written")
+	}
+	if _, err := src.Seek(oldTagSize, io.SeekStart); err != nil {
+		return differs(cause(err))
+	}
+	if same, err := sameBytes(f, src, oldSize-oldTagSize); err != nil {
+		return differs(cause(err))
+	} else if !same {
+		return differs("what follows its tag is not what followed the old tag")
+	}
+
+	got, _, err := readOpen(f)
+	if err != nil {
+		return differs(cause(err))
+	}
+	if got != want {
+		return differs(fmt.Sprintf("it reads back as %q, not %q", fmt.Sprint(got), fmt.Sprint(want)))
+	}
+	return nil
+}
+
+// sameBytes reports whether the next n bytes of a and of b are the same. A
+// reader that ends before n bytes is an error.
+func sameBytes(a, b io.Reader, n int64) (bool, error) {
+	bufA, bufB := make([]byte, compareBuffer), make([]byte, compareBuffer)
+	for n > 0 {
+		chunk := int(min(n, compareBuffer))
+		if _, err := io.ReadFull(a, bufA[:chunk]); err != nil {
+			return false, err
+		}
+		if _, err := io.ReadFull(b, bufB[:chunk]); err != nil {
+			return false, err
+		}
+		if !bytes.Equal(bufA[:chunk], bufB[:chunk]) {
+			return false, nil
+		}
+		n -= int64(chunk)
+	}
+	return true, nil
 }

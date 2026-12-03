@@ -660,7 +660,7 @@ func TestBuildBorrowsTheGenreWhenTheChosenReleaseHasNoStyles(t *testing.T) {
 // single "Daddy Cool / No Women No Cry", which is the track and not an album,
 // so the match is strong with no note.
 func TestBuildTakesADoubleASideSingleForTheTrack(t *testing.T) {
-	cands, err := parseDiscogs([]byte(boneyMMasters))
+	cands, err := parseDiscogs([]byte(boneyMMasters), testMaxYear)
 	if err != nil {
 		t.Fatal(err)
 	}

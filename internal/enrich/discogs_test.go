@@ -31,6 +31,10 @@ const liveSearchSample = `{"pagination":{},"results":[
 
 const testToken = "test-token"
 
+// testMaxYear is the last year parseDiscogs is to believe in tests that are
+// not about the year: after every year in the fixtures.
+const testMaxYear = 2100
+
 // fixtureQuery is a query searchFixture holds a usable match for, so a lookup
 // of it is answered by its first search and makes one request.
 var fixtureQuery = Query{Artist: "Test Artist", Title: "Test Track"}
@@ -543,7 +547,7 @@ func TestDiscogsPicksTheOriginalAmongTheLiveMasters(t *testing.T) {
 }
 
 func TestDiscogsReadsHowManyOwnARelease(t *testing.T) {
-	cands, err := parseDiscogs([]byte(boneyMMasters))
+	cands, err := parseDiscogs([]byte(boneyMMasters), testMaxYear)
 	if err != nil || len(cands) != 5 {
 		t.Fatalf("%d candidates, err %v", len(cands), err)
 	}
@@ -555,7 +559,7 @@ func TestDiscogsReadsHowManyOwnARelease(t *testing.T) {
 		t.Errorf("popularity = %v, want community.have of each: %v", got, want)
 	}
 	// A result without the count is unknown, not an error.
-	plain, err := parseDiscogs([]byte(searchFixture))
+	plain, err := parseDiscogs([]byte(searchFixture), testMaxYear)
 	if err != nil || len(plain) == 0 || plain[0].Popularity != 0 {
 		t.Errorf("without community.have: %+v, err %v; want popularity 0", plain, err)
 	}
@@ -572,7 +576,7 @@ func TestDiscogsNeverTakesNotOnLabelForALabel(t *testing.T) {
 		t.Fatal("test is broken: the fixture's first entry was not changed")
 	}
 	for name, body := range map[string]string{"as it came": boneyMMasters, "most popular": popular} {
-		cands, err := parseDiscogs([]byte(body))
+		cands, err := parseDiscogs([]byte(body), testMaxYear)
 		if err != nil {
 			t.Fatal(err)
 		}

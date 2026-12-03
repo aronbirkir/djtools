@@ -60,7 +60,10 @@ var discogsSearchTypes = []string{typeMaster, typeRelease}
 // 3: the artist is searched for without its featuring credit, and then the
 // first of several artists alone; candidates carry Release and no longer
 // Approx, and a remix is not answered by a search that found only the original.
-const discogsCacheVersion = 3
+// 4: a year is kept only when it is one (see parseDiscogs). Cached candidates
+// hold the year as it was parsed, so an older entry could still carry a year
+// that is now refused, and Apply would write any that has four digits.
+const discogsCacheVersion = 4
 
 // discogsMaxRequests is the most search requests one lookup makes: every
 // search type for every title variant of every artist variant.
@@ -153,7 +156,7 @@ func (d *Discogs) search(ctx context.Context, typ, artist, title string) ([]Cand
 	if err != nil {
 		return nil, fmt.Errorf("discogs: %w", err)
 	}
-	return parseDiscogs(body)
+	return parseDiscogs(body, d.Now().Year()+mbYearsAhead)
 }
 
 // discogsResult is one search hit. The response shape was confirmed against a
@@ -174,8 +177,11 @@ type discogsResult struct {
 
 // parseDiscogs reads a search response. An empty results array is a no-match; a
 // body with no results array at all (an error object, say) is an error, so it
-// is never cached as one.
-func parseDiscogs(body []byte) ([]Candidate, error) {
+// is never cached as one. A year is believed under the rule MusicBrainz's is
+// (mbYear): four digits, from mbMinYear to maxYear. Discogs sends "0" and
+// leaves the key out for a release with no year, and its data is typed in by
+// users; anything else is 0, unknown, and never reaches a tag.
+func parseDiscogs(body []byte, maxYear int) ([]Candidate, error) {
 	var r struct {
 		Results *[]discogsResult `json:"results"`
 	}
@@ -191,7 +197,7 @@ func parseDiscogs(body []byte) ([]Candidate, error) {
 		if !ok {
 			continue
 		}
-		year, _ := strconv.Atoi(strings.Trim(string(x.Year), `" `))
+		year := mbYear(strings.Trim(string(x.Year), `" `), maxYear)
 		out = append(out, Candidate{
 			Source:  SourceDiscogs,
 			Artist:  strings.TrimSpace(artist),
