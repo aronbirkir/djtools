@@ -89,7 +89,18 @@ are to be confirmed against those files when writing the plan.)
 4. **Show** a table of old vs new genre, label and year, in the aligned style of
    `dj rename`, with the other styles the release offered beside the genre and the
    note of any row that has one.
-5. **Apply** after confirmation, or after the user accepts rows in the review CSV.
+5. **Write** the strong matches after one confirmation. Medium matches are never
+   written in this run: with `--review <csv>` they are written to that file, before
+   anything is asked. Each entry is first checked the way the write step will check it
+   (file, tag layout, values, unchanged since it was read); what would be refused is
+   listed under `WOULD NOT BE WRITTEN` in the dry run and the real run alike, and is
+   not written.
+6. **Apply a review.** When the `--review` file exists the run looks nothing up (no
+   token, no cache): it reads the rows marked `accept`, holds each to the music
+   folder, to the library as it is now and to the write rules, shows what it will
+   write with every edited row marked, and writes after a confirmation. `--yes` does
+   not skip that confirmation when a row's values were changed in the file. The file
+   is not changed or removed, and is used up once applied.
 
 ## Write rules
 
@@ -112,7 +123,14 @@ are to be confirmed against those files when writing the plan.)
 `--musicbrainz`, `--verbose`, `--fields`, following the conventions of `dj prune` and `dj rename`. `--cache` is the lookup cache; when it is
 not given the cache is `enrich-cache.json` next to the `--xml` file, so a rerun from any
 directory reuses it. Discogs token from `DISCOGS_TOKEN`; never stored in the repo or a
-config file.
+config file, and not read at all when a review file is applied.
+
+- `--dry-run`: never writes a tag and never writes a review file. With a `--review`
+  file that exists it shows the rows that would be written and stops.
+- `--review <csv>` (no default name): when the file does not exist, the medium matches
+  are written to it and it is never written over; when it exists, it is applied and
+  nothing is looked up (Data flow, step 6). `--folder` and `--limit` then do nothing.
+- `--yes`: skips the confirmation, except for a review file with edited rows.
 
 - `--musicbrainz`: also ask MusicBrainz when Discogs has no usable match. Off by
   default: in the first real run (2026-11-30) its recording search returned no genres
@@ -134,7 +152,18 @@ config file.
 
 ## Error handling
 
-- Missing token: stop before any lookup with a clear message.
+- Missing token: stop before any lookup with a clear message. No token is needed, or
+  read, to apply a review file.
+- A `--review` file that cannot be written (it appeared meanwhile, its folder is not
+  there): stop before any tag is written. The folder is checked before the lookups.
+- A `--review` file that cannot be read as one: stop. A row of it that cannot be used
+  (unknown decision, changed plan columns, outside the music folder, not in the
+  library, against the write rules as the library is now) is listed with its row
+  number and not applied; the other rows go on.
+- Declined or unanswered confirmation: nothing is written.
+- Ctrl-C during the lookups stops them and saves the cache; during the writing it
+  stops before the next file, and the file in hand is finished. A second Ctrl-C does
+  not kill the process while files are written.
 - HTTP 429 / rate limit: honour `Retry-After`, retry a few times, then mark the track
   "lookup failed" and continue. Discogs is limited to 60 requests per minute (about an
   hour for the full set; cached afterwards).
@@ -143,7 +172,12 @@ config file.
 - Cache is saved as results arrive, so an interrupted run loses no completed lookups.
 - Tag write failures are reported per file and are not fatal to the batch.
 - If a file's tags changed since the plan was built, skip it and report it.
-- Exit codes: `0` success, `1` stopped, `2` partial failure.
+- A file or tag whose layout is not certain is refused, listed with the reason before
+  anything is asked, and left as it is (see the plan, "Task 10 as built").
+- Exit codes: `0` success; `1` stopped (declined, interrupted, usage error, missing
+  token, unreadable XML or review file); `2` partial failure (a lookup or a write
+  failed, a strong match's file was refused, or a marked review row could not be
+  used). When both apply, `1` wins.
 
 ## Testing
 
