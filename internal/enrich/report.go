@@ -43,6 +43,12 @@ const (
 	libraryTag    = "(library)"
 	libraryMark   = " " + libraryTag
 	libraryLegend = libraryTag + " marks a value from the rekordbox library, not from the file's own tag"
+
+	// headingRefused is over the entries whose file would not be written to,
+	// each with the reason (Plan.Refused), and totalRefused counts them at the
+	// end of the totals line, where there are any.
+	headingRefused = "WOULD NOT BE WRITTEN (the write step refuses these files; they are left as they are)"
+	totalRefused   = "%d would not be written"
 )
 
 // Summary writes the table of proposed changes, the skipped and failed tracks,
@@ -56,8 +62,10 @@ const (
 // entry's release offered more styles than the one proposed
 // (Entry.OtherStyles), so the owner can see what else there was to choose.
 // NOTE is there only when some entry has a note (Entry.Note: why the entry
-// goes to review whatever it scored). Every value is passed through cell, so
-// nothing in a tag or an error can break the layout.
+// goes to review whatever it scored). After the skipped and the failed tracks
+// come the entries of the table whose file would not be written to
+// (Plan.Refused), and the totals count them when there are any. Every value is
+// passed through cell, so nothing in a tag or an error can break the layout.
 func Summary(w io.Writer, p *Plan) error {
 	if len(p.Entries) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
@@ -125,6 +133,7 @@ func Summary(w io.Writer, p *Plan) error {
 	}
 	list(w, "SKIPPED", p.Skipped)
 	list(w, "LOOKUP FAILED (will be retried on the next run)", p.Failed)
+	list(w, headingRefused, p.Refused)
 
 	strong, medium := 0, 0
 	for _, e := range p.Entries {
@@ -134,8 +143,12 @@ func Summary(w io.Writer, p *Plan) error {
 			medium++
 		}
 	}
-	_, err := fmt.Fprintf(w, "\n%d %s, %d %s, %d skipped, %d lookups failed, %d %s\n",
+	totals := fmt.Sprintf("%d %s, %d %s, %d skipped, %d lookups failed, %d %s",
 		strong, BandStrong, medium, BandMedium, len(p.Skipped), len(p.Failed), p.Unchanged, StatusComplete)
+	if len(p.Refused) > 0 {
+		totals += ", " + fmt.Sprintf(totalRefused, len(p.Refused))
+	}
+	_, err := fmt.Fprintf(w, "\n%s\n", totals)
 	return err
 }
 

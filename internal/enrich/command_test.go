@@ -110,27 +110,6 @@ func TestDryRunShowsThePlanAndChangesNothing(t *testing.T) {
 	}
 }
 
-func TestWithoutDryRunTheTagWritingIsNotAvailableYet(t *testing.T) {
-	c, src := newCollection(t)
-	code, _, errOut := run(t, c.config(), src, "")
-	if code != exitStopped {
-		t.Errorf("exit %d, want %d", code, exitStopped)
-	}
-	if src.calls != 0 {
-		t.Errorf("made %d lookups before refusing; want none", src.calls)
-	}
-	if !strings.Contains(errOut, msgNoWrites) {
-		t.Errorf("stderr lacks the reason:\n%s", errOut)
-	}
-
-	// The refusal comes before the XML is even opened.
-	cfg := c.config()
-	cfg.xmlPath = filepath.Join(c.music, "no-such.xml")
-	if code, _, errOut := run(t, cfg, src, ""); code != exitStopped || !strings.Contains(errOut, msgNoWrites) {
-		t.Errorf("exit %d, stderr %q", code, errOut)
-	}
-}
-
 // messages is the lines of stderr that are not progress: the ones that say
 // something went wrong.
 func messages(stderr string) []string {

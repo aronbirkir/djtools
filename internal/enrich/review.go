@@ -326,13 +326,28 @@ var linkFile = os.Link
 // through guarded. The one error that comes with a count above 0 is
 // ErrReviewTempLeft: the file is written.
 func WriteReview(path string, p *Plan, musicDir string) (written int, left []Skip, err error) {
+	rows, left := reviewRows(p, musicDir)
+	if len(rows) == 0 {
+		return 0, left, nil
+	}
 	var buf bytes.Buffer
 	buf.WriteString(utf8BOM)
 	w := csv.NewWriter(&buf)
-	if err := w.Write(reviewHeader); err != nil {
-		return 0, nil, err
+	if err := w.WriteAll(append([][]string{reviewHeader}, rows...)); err != nil {
+		return 0, left, err
 	}
-	rows := 0
+	if err := writeNewFile(path, buf.Bytes()); err != nil {
+		if errors.Is(err, ErrReviewTempLeft) {
+			return len(rows), left, err
+		}
+		return 0, left, err
+	}
+	return len(rows), left, nil
+}
+
+// reviewRows is the rows WriteReview writes for p, the header aside, and the
+// medium entries it leaves out, with the reason. A dry run counts with it.
+func reviewRows(p *Plan, musicDir string) (rows [][]string, left []Skip) {
 	for _, e := range p.Entries {
 		if e.Band != BandMedium {
 			continue
@@ -346,25 +361,9 @@ func WriteReview(path string, p *Plan, musicDir string) (written int, left []Ski
 		for i, col := range reviewHeader {
 			row[i] = guarded(cells[col])
 		}
-		if err := w.Write(row); err != nil {
-			return 0, left, err
-		}
-		rows++
+		rows = append(rows, row)
 	}
-	w.Flush()
-	if err := w.Error(); err != nil {
-		return 0, left, err
-	}
-	if rows == 0 {
-		return 0, left, nil
-	}
-	if err := writeNewFile(path, buf.Bytes()); err != nil {
-		if errors.Is(err, ErrReviewTempLeft) {
-			return rows, left, err
-		}
-		return 0, left, err
-	}
-	return rows, left, nil
+	return rows, left
 }
 
 // reviewCells is e as the cells of a row, by column, before they are guarded.

@@ -118,6 +118,10 @@ type Plan struct {
 	Skipped   []Skip  // sorted by Name
 	Failed    []Skip  // lookups that errored; retried on the next run
 	Unchanged int     // files that turned out to need nothing
+	// Refused is the entries whose file the write step would refuse, with the
+	// reason. Build does not set it: the command does (refusals), once the
+	// plan is made, so that the table can say so before anything is asked.
+	Refused []Skip
 	// Fields is what the run worked on. Summary shows the columns of these
 	// fields only; a plan with none set (one made by hand) shows them all.
 	Fields FieldSet

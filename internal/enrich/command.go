@@ -18,8 +18,8 @@ import (
 // Exit codes, matching dj prune and dj rename.
 const (
 	exitOK      = 0
-	exitStopped = 1 // declined, usage error, missing token, unreadable XML
-	exitPartial = 2 // some lookups or writes failed
+	exitStopped = 1 // declined, interrupted, usage error, missing token, unreadable XML or review file
+	exitPartial = 2 // some lookups or writes failed, a file was refused, or a review row could not be used
 )
 
 // saveEvery is how many new lookups pass between cache saves, so an
@@ -35,6 +35,11 @@ const (
 	flagMusicBrainz = "musicbrainz"
 	flagVerbose     = "verbose"
 	flagFields      = "fields"
+	flagReview      = "review"
+	flagYes         = "yes"
+	flagDryRun      = "dry-run"
+	flagFolder      = "folder"
+	flagLimit       = "limit"
 )
 
 type config struct {
@@ -42,6 +47,7 @@ type config struct {
 	cache                     string // the --cache flag; "" means next to the XML
 	limit                     int
 	dryRun, yes               bool
+	reviewPath                string   // the --review flag; "" means no review file
 	musicBrainz               bool     // ask MusicBrainz too
 	verbose                   bool     // a progress line for every track
 	fields                    FieldSet // the fields to work on (--fields)
@@ -54,10 +60,14 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 	fs.SetOutput(stderr)
 	fs.StringVar(&cfg.xmlPath, "xml", "rekordbox.xml", "rekordbox XML export")
 	fs.StringVar(&cfg.musicDir, "music", "music", "music folder")
-	fs.StringVar(&cfg.folder, "folder", "", "only tracks under this folder")
-	fs.IntVar(&cfg.limit, "limit", 0, "look at no more than this many tracks; counts the tracks selected from the XML, before their files are read (0 means all)")
-	fs.BoolVar(&cfg.dryRun, "dry-run", false, "show the plan, change nothing")
-	fs.BoolVar(&cfg.yes, "yes", false, "skip the confirmation prompt")
+	fs.StringVar(&cfg.folder, flagFolder, "", "only tracks under this folder")
+	fs.IntVar(&cfg.limit, flagLimit, 0, "look at no more than this many tracks; counts the tracks selected from the XML, before their files are read (0 means all)")
+	fs.BoolVar(&cfg.dryRun, flagDryRun, false, "show what would be written, change nothing: no tag, and no review file")
+	fs.BoolVar(&cfg.yes, flagYes, false, "skip the confirmation prompt; it is still asked when a review file has rows whose values were changed")
+	fs.StringVar(&cfg.reviewPath, flagReview, "",
+		"review CSV `file`. When it does not exist, the medium matches are written to it; fill in its "+colDecision+
+			" column ("+DecisionAccept+" or "+DecisionSkip+") and run again. When it exists, nothing is looked up: its rows marked "+
+			DecisionAccept+" are shown and, once confirmed, written")
 	fs.BoolVar(&cfg.musicBrainz, flagMusicBrainz, false, "also ask MusicBrainz when Discogs has no usable match; it currently supplies only a year and can be slow")
 	fs.BoolVar(&cfg.verbose, flagVerbose, false, "print a progress line for every track, not only for those that are looked up")
 	fields := fs.String(flagFields, strings.Join(fieldNames, ","),
@@ -67,7 +77,8 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: dj enrich [flags]")
 		fmt.Fprintf(stderr, "looks tracks up on Discogs; with --%s, also on MusicBrainz when Discogs has no usable match\n", flagMusicBrainz)
-		fmt.Fprintf(stderr, "needs a Discogs personal token in $%s\n", TokenEnv)
+		fmt.Fprintf(stderr, "needs a Discogs personal token in $%s, except to apply a --%s file that exists\n", TokenEnv, flagReview)
+		fmt.Fprintf(stderr, "writes the strong matches after a confirmation; medium ones only from a --%s file\n", flagReview)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -95,6 +106,20 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		return code
 	}
 
+	ctx, stop := interruptContext(context.Background())
+	defer stop()
+
+	// A review file that is there is applied, and nothing is looked up: no
+	// token is read, no cache opened and no source made.
+	reviewing, err := reviewExists(cfg.reviewPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "dj enrich: --%s: %v\n", flagReview, err)
+		return exitStopped
+	}
+	if reviewing {
+		return reviewRun(ctx, cfg, stdout, stderr, stdin)
+	}
+
 	token := os.Getenv(TokenEnv)
 	if token == "" {
 		fmt.Fprintf(stderr, "dj enrich: %s is not set; create a token at discogs.com/settings/developers\n", TokenEnv)
@@ -110,11 +135,8 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
 		return exitStopped
 	}
-	ctx, stop := interruptContext(context.Background())
-	defer stop()
-
 	src := realSources(token, cache, cfg.musicBrainz)
-	code = execute(ctx, cfg, src, stdout, stderr, stdin)
+	code = lookupRun(ctx, cfg, src, stdout, stderr, stdin)
 	if err := cache.Save(); err != nil {
 		fmt.Fprintf(stderr, "dj enrich: saving the cache: %v\n", err)
 		if code == exitOK {
@@ -160,7 +182,6 @@ const (
 	// the lookups are saved already.
 	msgInterrupted = "interrupted; saving the lookups so far"
 	msgThrottled   = "try again later (the lookups so far are cached)"
-	msgNoWrites    = "writing tags is not available yet; re-run with --dry-run"
 	// A switched-off source is reported as "<name> <msgSwitchedOff>: <why>;
 	// <msgRetriedNextRun>".
 	msgSwitchedOff    = "is not asked again in this run"
@@ -312,27 +333,47 @@ func cachePath(flagValue, xmlPath string) string {
 }
 
 // execute is Run after flags and credentials: it takes the source as a
-// parameter so tests can supply a fake.
+// parameter so tests can supply a fake. Like Run, it applies a review file
+// that is there (reviewRun) and then asks src nothing.
 func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writer, stdin io.Reader) int {
+	reviewing, err := reviewExists(cfg.reviewPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "dj enrich: --%s: %v\n", flagReview, err)
+		return exitStopped
+	}
+	if reviewing {
+		return reviewRun(ctx, cfg, stdout, stderr, stdin)
+	}
+	return lookupRun(ctx, cfg, src, stdout, stderr, stdin)
+}
+
+// library is the rekordbox export of cfg, read, and the music folder as a
+// whole path. Nothing here, or anywhere, writes the export.
+func library(cfg config) (coll *rekordbox.Collection, musicDir string, err error) {
+	f, err := os.Open(cfg.xmlPath)
+	if err != nil {
+		return nil, "", err
+	}
+	coll, err = rekordbox.Parse(f)
+	f.Close()
+	if err != nil {
+		return nil, "", err
+	}
+	musicDir, err = filepath.Abs(cfg.musicDir)
+	return coll, musicDir, err
+}
+
+// lookupRun is the run that looks tracks up: it builds the plan and shows it,
+// and, unless it is a dry run, writes the medium matches to the review file
+// that was asked for and, after a confirmation, the strong matches to their
+// files. A medium match is never written to a file here: only a review file
+// that has been filled in gets one written (reviewRun).
+func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Writer, stdin io.Reader) int {
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
 		return exitStopped
 	}
-	// Refuse before any work: a full lookup run takes about an hour.
-	if !cfg.dryRun {
-		fmt.Fprintf(stderr, "dj enrich: %s\n", msgNoWrites)
-		return exitStopped
-	}
-	f, err := os.Open(cfg.xmlPath)
-	if err != nil {
-		return fail(err)
-	}
-	coll, err := rekordbox.Parse(f)
-	f.Close()
-	if err != nil {
-		return fail(err)
-	}
-	musicDir, err := filepath.Abs(cfg.musicDir)
+	coll, musicDir, err := library(cfg)
 	if err != nil {
 		return fail(err)
 	}
@@ -360,6 +401,9 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 	printer := &progressPrinter{w: stderr, verbose: cfg.verbose}
 	plan, err := Build(ctx, tracks, src, cfg.fields, printer.track)
 	printer.finish()
+	if plan != nil {
+		plan.Refused = refusals(plan.Entries, musicDir)
+	}
 	if err != nil {
 		// A run that stops early still shows what it found.
 		if plan != nil && len(plan.Entries)+len(plan.Skipped)+len(plan.Failed)+plan.Unchanged > 0 {
@@ -391,9 +435,83 @@ func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writ
 		}
 	}
 
-	fmt.Fprintln(stdout, "\nThis was a dry run. No tags were changed.")
+	code := exitOK
 	if len(plan.Failed) > 0 {
-		return exitPartial
+		code = exitPartial
 	}
-	return exitOK
+	// What may be written here: the strong matches, and of those the ones
+	// whose file the write step does not refuse. Everything else in the plan
+	// is medium, and waits for review.
+	refused := map[string]bool{}
+	for _, r := range plan.Refused {
+		refused[r.Path] = true
+	}
+	var toWrite []Entry
+	medium := 0
+	for _, e := range plan.Entries {
+		switch {
+		case e.Band != BandStrong:
+			medium++
+		case refused[e.Path]:
+			code = exitPartial
+		default:
+			toWrite = append(toWrite, e)
+		}
+	}
+
+	// The review file comes before anything is asked: it is what is left of a
+	// long run when the answer is no.
+	reviewWritten := false
+	switch {
+	case medium == 0:
+		if cfg.reviewPath != "" {
+			fmt.Fprintf(stdout, "\n%s\n", msgNoMedium)
+		}
+	case cfg.reviewPath == "":
+		fmt.Fprintf(stdout, "\n"+msgMediumNotApplied+"\n", medium, flagReview)
+	case cfg.dryRun:
+		rows, left := reviewRows(plan, musicDir)
+		fmt.Fprintf(stdout, "\n"+msgReviewWouldWrite+"\n", len(rows), cell(cfg.reviewPath))
+		list(stdout, headingLeftOut, left)
+	default:
+		n, left, err := WriteReview(cfg.reviewPath, plan, musicDir)
+		if err != nil && !errors.Is(err, ErrReviewTempLeft) {
+			fmt.Fprintf(stderr, "dj enrich: %s: %s\n", msgReviewFailed, cell(err.Error()))
+			return exitStopped
+		}
+		if n > 0 {
+			fmt.Fprintf(stdout, "\n"+msgReviewWritten+"\n", n, cell(cfg.reviewPath))
+		} else {
+			fmt.Fprintf(stdout, "\n%s\n", msgNoReviewRows)
+		}
+		list(stdout, headingLeftOut, left)
+		if err != nil {
+			fmt.Fprintf(stderr, "dj enrich: %s\n", cell(err.Error()))
+		}
+		reviewWritten = n > 0
+	}
+	// howTo says what to do with the review file, last, where it is read.
+	howTo := func() {
+		if reviewWritten {
+			fmt.Fprintf(stdout, "\n"+msgReviewHowTo+"\n", cell(cfg.reviewPath), DecisionAccept, colDecision, flagReview)
+		}
+	}
+
+	if cfg.dryRun {
+		fmt.Fprintf(stdout, "\n%s\n", msgDryRun)
+		return code
+	}
+	if len(toWrite) == 0 {
+		fmt.Fprintf(stdout, "\n%s\n", msgNoStrong)
+		howTo()
+		return code
+	}
+	if !cfg.yes && !confirm(stdin, stdout, fmt.Sprintf(msgConfirm, len(toWrite))) {
+		fmt.Fprintln(stdout, msgNothingWritten)
+		howTo()
+		return exitStopped
+	}
+	_, wrote := writeTags(ctx, cfg, toWrite, musicDir, stdout, stderr)
+	howTo()
+	return worse(code, wrote)
 }

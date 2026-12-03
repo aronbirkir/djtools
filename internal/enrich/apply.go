@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -186,15 +187,37 @@ type ApplyResult struct {
 // of these does not hold the entry fails with one of the Reason constants. A
 // refusal costs a file its enrichment; a wrong write costs the file.
 func Apply(entries []Entry) *ApplyResult {
-	res := &ApplyResult{}
-	for _, e := range entries {
-		if err := applyOne(e); err != nil {
-			res.Failures = append(res.Failures, Skip{Name: e.Path, Reason: err.Error(), Path: e.Path})
-			continue
-		}
-		res.Written++
-	}
+	res, _ := ApplyContext(context.Background(), entries, nil)
 	return res
+}
+
+// ApplyContext is Apply that can be stopped, and that tells of each file as
+// it goes. ctx is looked at before each file and never during one: a file that
+// has been started is finished, so cancelling leaves every file either as it
+// was or wholly written. When ctx ends before the last entry, what was done so
+// far is returned together with the context's error; the entries not reached
+// are in neither count.
+//
+// each, when not nil, is called after every entry that was tried: done counts
+// it, and reason is why it failed, or "" when it was written.
+func ApplyContext(ctx context.Context, entries []Entry, each func(done int, e Entry, reason string)) (*ApplyResult, error) {
+	res := &ApplyResult{}
+	for i, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		reason := ""
+		if err := applyOne(e); err != nil {
+			reason = err.Error()
+			res.Failures = append(res.Failures, Skip{Name: e.Path, Reason: reason, Path: e.Path})
+		} else {
+			res.Written++
+		}
+		if each != nil {
+			each(i+1, e, reason)
+		}
+	}
+	return res, nil
 }
 
 // WriteRefusal is the reason Apply would refuse to write to the file at path
@@ -212,6 +235,21 @@ func WriteRefusal(path string) string {
 	return ""
 }
 
+// EntryRefusal is the reason Apply would refuse e before it wrote anything,
+// or "" when there is none: WriteRefusal's checks of the file, and before and
+// after them the checks Apply makes of the entry itself, that its values are
+// fit to write and that the file is still in the state the entry was planned
+// from. It reads the file and writes nothing. Like WriteRefusal it does not
+// say that the write would succeed, and Apply makes every check again.
+func EntryRefusal(e Entry) string {
+	in, _, err := checkedEntry(e)
+	if err != nil {
+		return err.Error()
+	}
+	in.src.Close()
+	return ""
+}
+
 // refusal is an error made of a reason and, optionally, its detail.
 func refusal(reason string, detail ...any) error {
 	if len(detail) == 0 {
@@ -220,18 +258,20 @@ func refusal(reason string, detail ...any) error {
 	return errors.New(reason + ": " + fmt.Sprint(detail...))
 }
 
-func applyOne(e Entry) error {
+// checkedEntry makes every check that comes before a write: the values, the
+// file and its tag (inspect), and the state the file is in. It returns the
+// file, open, for the caller to close, and the tags it holds now.
+func checkedEntry(e Entry) (*inspected, fileTags, error) {
 	if e.New == (Fields{}) {
-		return refusal(ReasonNothingToWrite)
+		return nil, fileTags{}, refusal(ReasonNothingToWrite)
 	}
 	if err := checkValues(e.New); err != nil {
-		return err
+		return nil, fileTags{}, err
 	}
 	in, err := inspect(e.Path)
 	if err != nil {
-		return err
+		return nil, fileTags{}, err
 	}
-	defer in.src.Close()
 
 	// The plan may be minutes or hours old, and rekordbox, or the owner, may
 	// have written the file or put another in its place since. The file must
@@ -242,15 +282,27 @@ func applyOne(e Entry) error {
 	// the library's values. An entry that records no state is not taken to
 	// match a file by having nothing to compare.
 	if !e.Planned.known() {
-		return refusal(ReasonNoIdentity)
+		in.src.Close()
+		return nil, fileTags{}, refusal(ReasonNoIdentity)
 	}
 	before, state, err := readOpen(in.src)
 	if err != nil {
-		return refusal(ReasonUnreadable, cause(err))
+		in.src.Close()
+		return nil, fileTags{}, refusal(ReasonUnreadable, cause(err))
 	}
 	if !state.same(e.Planned) || before.Fields != e.File {
-		return refusal(ReasonChanged)
+		in.src.Close()
+		return nil, fileTags{}, refusal(ReasonChanged)
 	}
+	return in, before, nil
+}
+
+func applyOne(e Entry) error {
+	in, before, err := checkedEntry(e)
+	if err != nil {
+		return err
+	}
+	defer in.src.Close()
 	want := before
 	want.Fields = overlay(before.Fields, e.New)
 

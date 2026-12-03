@@ -32,6 +32,26 @@ type Track struct {
 // re-checks each file's own tags.
 func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folder string, fields FieldSet) []Track {
 	var out []Track
+	for _, t := range libraryTracks(c, musicDir, host) {
+		if folder != "" && !within(t.Path, folder) {
+			continue
+		}
+		year := ""
+		if t.Year != 0 {
+			year = strconv.Itoa(t.Year)
+		}
+		if !fields.needsWork(Fields{Genre: t.Genre, Label: t.Label, Year: year}) {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// libraryTracks is every .mp3 track of the library whose file is under
+// musicDir, whether it needs work or not, in the library's order.
+func libraryTracks(c *rekordbox.Collection, musicDir string, host rekordbox.Host) []Track {
+	var out []Track
 	seen := map[string]bool{}
 	for _, t := range c.Tracks {
 		loc := rekordbox.ClassifyLocation(t.Location, musicDir, host)
@@ -39,9 +59,6 @@ func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folde
 			continue
 		}
 		if !strings.EqualFold(filepath.Ext(loc.Path), ".mp3") {
-			continue
-		}
-		if folder != "" && !within(loc.Path, folder) {
 			continue
 		}
 		// AppleDouble sidecars ("._x.mp3") are not music; rename skips them too.
@@ -54,13 +71,6 @@ func Select(c *rekordbox.Collection, musicDir string, host rekordbox.Host, folde
 			continue
 		}
 		seen[key] = true
-		year := ""
-		if t.Year != 0 {
-			year = strconv.Itoa(t.Year)
-		}
-		if !fields.needsWork(Fields{Genre: t.Genre, Label: t.Label, Year: year}) {
-			continue
-		}
 		out = append(out, Track{ID: t.TrackID, Path: loc.Path, Rel: relativeTo(loc.Path, musicDir), Artist: t.Artist, Title: t.Name,
 			Genre: t.Genre, Label: t.Label, Year: t.Year})
 	}
