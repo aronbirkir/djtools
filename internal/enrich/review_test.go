@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -102,9 +103,12 @@ func writeReviewOf(t *testing.T, entries ...Entry) string {
 			medium++
 		}
 	}
-	n, err := WriteReview(path, &Plan{Entries: entries}, "")
+	n, left, err := WriteReview(path, &Plan{Entries: entries}, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("WriteReview left out %+v", left)
 	}
 	if n != medium {
 		t.Fatalf("WriteReview wrote %d rows, want %d", n, medium)
@@ -142,7 +146,7 @@ func accept(t *testing.T, s *sheet, row int) {
 }
 
 // oneAccepted fails the test unless rev is one accepted entry and nothing else.
-func oneAccepted(t *testing.T, rev *Review) Entry {
+func oneAccepted(t *testing.T, rev *Review) ReviewedEntry {
 	t.Helper()
 	if len(rev.Accepted) != 1 || len(rev.Problems) != 0 {
 		t.Fatalf("accepted %+v, problems %+v; want one entry accepted", rev.Accepted, rev.Problems)
@@ -173,6 +177,9 @@ func TestReviewRoundTripIsWrittenToTheFile(t *testing.T) {
 	if got.Path != e.Path || got.Old != e.Old || got.File != e.File || got.New != e.New {
 		t.Errorf("read back %+v, want %+v", got, e)
 	}
+	if got.Proposed != e.New || got.Edited() != (FieldSet{}) || got.GenreNotOffered() || got.Row != 2 || got.Name != e.Path {
+		t.Errorf("a row left as proposed read back as proposed %+v, edited %+v, row %d, name %q", got.Proposed, got.Edited(), got.Row, got.Name)
+	}
 	if !got.Planned.same(e.Planned) || !got.Planned.known() {
 		t.Errorf("state read back %+v, want %+v", got.Planned, e.Planned)
 	}
@@ -180,7 +187,7 @@ func TestReviewRoundTripIsWrittenToTheFile(t *testing.T) {
 		got.Matched != e.Matched || got.Note != e.Note || !slices.Equal(got.OtherStyles, e.OtherStyles) || got.Score != e.Score {
 		t.Errorf("what is shown read back as %+v, want %+v", got, e)
 	}
-	mustApply(t, got)
+	mustApply(t, got.Entry)
 	want := Fields{Genre: "Techno", Label: "Test Label", Year: "2001"}
 	if tags := readBack(t, e.Path).Fields; tags != want {
 		t.Errorf("tags = %+v, want %+v", tags, want)
@@ -203,7 +210,7 @@ func TestReviewedEntryIsRefusedWhenTheFileChangedSinceThePlan(t *testing.T) {
 			e := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: "Techno"})
 			got := oneAccepted(t, reviewed(t, func(s *sheet) { accept(t, s, 0) }, e))
 			change(t, e.Path)
-			wantRefused(t, got, ReasonChanged, e.Path, mustRead(t, e.Path))
+			wantRefused(t, got.Entry, ReasonChanged, e.Path, mustRead(t, e.Path))
 		})
 	}
 }
@@ -220,7 +227,12 @@ func TestReviewTakesAnEditedValue(t *testing.T) {
 	if got.New != want {
 		t.Fatalf("New = %+v, want %+v", got.New, want)
 	}
-	mustApply(t, got)
+	// The row says what the plan had proposed and which fields were changed.
+	// One of the other styles on offer needs no further remark.
+	if got.Proposed != e.New || got.Edited() != (FieldSet{Genre: true, Year: true}) || got.GenreNotOffered() {
+		t.Errorf("proposed %+v, edited %+v, genre not offered %v", got.Proposed, got.Edited(), got.GenreNotOffered())
+	}
+	mustApply(t, got.Entry)
 	if tags := readBack(t, e.Path).Fields; tags != want {
 		t.Errorf("tags = %+v, want %+v", tags, want)
 	}
@@ -235,7 +247,10 @@ func TestReviewDoesNotWriteABlankedField(t *testing.T) {
 	if want := (Fields{Genre: "Techno"}); got.New != want {
 		t.Fatalf("New = %+v, want %+v", got.New, want)
 	}
-	mustApply(t, got)
+	if got.Edited() != (FieldSet{Year: true}) || got.Proposed != e.New {
+		t.Errorf("edited %+v, proposed %+v; a blanked value is an edit", got.Edited(), got.Proposed)
+	}
+	mustApply(t, got.Entry)
 	if tags := readBack(t, e.Path).Fields; tags != (Fields{Genre: "Techno"}) {
 		t.Errorf("tags = %+v; the blanked year must not be written", tags)
 	}
@@ -279,80 +294,6 @@ func TestReviewReturnsOnlyAcceptedRows(t *testing.T) {
 	}
 }
 
-func TestReviewRowProblems(t *testing.T) {
-	generic := Fields{Genre: GenericGenres[0]}
-	techno := Fields{Genre: "Techno"}
-	cases := []struct {
-		name   string
-		file   Fields         // what the file holds
-		add    Fields         // what the plan proposes
-		entry  func(e *Entry) // changes to the entry before it is written
-		edit   func(s *sheet) // what the person does, besides accepting
-		fields FieldSet       // zero: all
-		want   string
-	}{
-		{name: "a decision that is not known", file: generic, add: techno,
-			edit: func(s *sheet) { s.set(t, 0, colDecision, "maybe") }, want: ProblemDecision},
-		{name: "every proposed value blanked", file: generic, add: Fields{Genre: "Techno", Year: "2001"},
-			edit: func(s *sheet) { s.set(t, 0, colNewGenre, ""); s.set(t, 0, colNewYear, "  ") }, want: ProblemNothingProposed},
-		{name: "a genre over a specific one", file: techno, add: Fields{Label: "Test Label"},
-			edit: func(s *sheet) { s.set(t, 0, colNewGenre, "House") }, want: ProblemWriteRule},
-		{name: "a genre over a specific one of the library", file: generic, add: Fields{Label: "Test Label"},
-			entry: func(e *Entry) { e.Old.Genre = "Deep Tech" },
-			edit:  func(s *sheet) { s.set(t, 0, colNewGenre, "House") }, want: ProblemWriteRule},
-		{name: "a label over one", file: Fields{Label: "Kept"}, add: techno,
-			edit: func(s *sheet) { s.set(t, 0, colNewLabel, "Other") }, want: ProblemWriteRule},
-		{name: "a label over the library's", file: Fields{}, add: techno,
-			entry: func(e *Entry) { e.Old.Label = "Kept In The Library" },
-			edit:  func(s *sheet) { s.set(t, 0, colNewLabel, "Other") }, want: ProblemWriteRule},
-		{name: "a year over one", file: Fields{Year: "1999"}, add: techno,
-			edit: func(s *sheet) { s.set(t, 0, colNewYear, "2001") }, want: ProblemWriteRule},
-		{name: "a field the run does not work on", file: generic, add: Fields{Genre: "Techno", Label: "Test Label"},
-			fields: FieldSet{Genre: true}, want: ProblemFieldNotChosen},
-		{name: "a generic genre", file: generic, add: techno,
-			edit: func(s *sheet) { s.set(t, 0, colNewGenre, strings.ToLower(GenericGenres[1])) }, want: ProblemGenericGenre},
-		{name: "a year that is not one", file: generic, add: techno,
-			edit: func(s *sheet) { s.set(t, 0, colNewYear, "20011") }, want: ReasonInvalidValue},
-		{name: "a genre read as a number", file: generic, add: techno,
-			edit: func(s *sheet) { s.set(t, 0, colNewGenre, "17") }, want: ReasonInvalidValue},
-		{name: "an entry with no state", file: generic, add: techno,
-			entry: func(e *Entry) { e.Planned = FileState{} }, want: ReasonNoIdentity},
-		{name: "a path that is not whole", file: generic, add: techno,
-			entry: func(e *Entry) { e.Path = filepath.Base(e.Path) }, want: ProblemPlanColumns},
-		{name: "a size that is not a number", file: generic, add: techno,
-			edit: func(s *sheet) {
-				s.set(t, 0, colFileSize, "1E+05")
-				s.set(t, 0, colCheck, reviewCheck(func(col string) string { return s.get(t, 0, col) }))
-			}, want: ProblemPlanColumns},
-		{name: "a time that is not one", file: generic, add: techno,
-			edit: func(s *sheet) {
-				s.set(t, 0, colFileMtime, "45000.5")
-				s.set(t, 0, colCheck, reviewCheck(func(col string) string { return s.get(t, 0, col) }))
-			}, want: ProblemPlanColumns},
-		{name: "a row cut short", file: generic, add: techno,
-			edit: func(s *sheet) { s.rows[0] = s.rows[0][:s.col(t, colPath)+1] }, want: ProblemPlanColumns},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			e := mediumFor(t, tc.file, tc.add)
-			if tc.entry != nil {
-				tc.entry(&e)
-			}
-			path := writeReviewOf(t, e)
-			s := openSheet(t, path)
-			accept(t, s, 0)
-			if tc.edit != nil {
-				tc.edit(s)
-			}
-			s.save(t, path)
-			p := oneProblem(t, mustReadReview(t, path, tc.fields), tc.want)
-			if p.Row != 2 || p.Name != e.Path {
-				t.Errorf("problem at row %d named %q; want row 2 (the header is row 1) named by the track column", p.Row, p.Name)
-			}
-		})
-	}
-}
-
 // With the run's fields given, a row is taken once the value of the field
 // left out is blanked.
 func TestReviewTakesARowOnceTheUnchosenFieldIsBlanked(t *testing.T) {
@@ -365,32 +306,6 @@ func TestReviewTakesARowOnceTheUnchosenFieldIsBlanked(t *testing.T) {
 	got := oneAccepted(t, mustReadReview(t, path, FieldSet{Genre: true}))
 	if got.New != (Fields{Genre: "Techno"}) {
 		t.Errorf("New = %+v", got.New)
-	}
-}
-
-// Every column the entry is rebuilt from is held to what was written: a cell
-// a spreadsheet reformatted, or one a person changed (the current genre
-// blanked, say, to get a genre written over a specific one), is a problem.
-func TestReviewRefusesARowWhosePlanColumnsChanged(t *testing.T) {
-	file := Fields{Genre: "Techno", Label: "Kept", Year: "1999"}
-	for _, col := range append([]string{colCheck}, reviewChecked...) {
-		for name, change := range map[string]func(string) string{
-			"changed": func(v string) string { return v + "1" },
-			"blanked": func(string) string { return "" },
-		} {
-			t.Run(col+" "+name, func(t *testing.T) {
-				e := mediumFor(t, file, Fields{Genre: "House"})
-				e.Old.Genre = GenericGenres[0] // so that every checked cell has something in it to lose
-				rev := reviewed(t, func(s *sheet) {
-					accept(t, s, 0)
-					if s.get(t, 0, col) == "" {
-						t.Fatalf("%s is empty as written; the case shows nothing", col)
-					}
-					s.set(t, 0, col, change(s.get(t, 0, col)))
-				}, e)
-				oneProblem(t, rev, ProblemPlanColumns)
-			})
-		}
 	}
 }
 
@@ -525,27 +440,6 @@ func removeColumn(t *testing.T, s *sheet, name string) {
 	}
 }
 
-func TestReadReviewNamesTheColumnsThatAreMissing(t *testing.T) {
-	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
-	for _, missing := range [][]string{{colDecision}, {colPath, colFileMtime}, {colCheck}, {colNewGenre}, {colCurrentYear}, reviewRequired} {
-		path := writeReviewOf(t, e)
-		s := openSheet(t, path)
-		for _, col := range missing {
-			removeColumn(t, s, col)
-		}
-		s.save(t, path)
-		rev, err := ReadReview(path, AllFields())
-		if !errors.Is(err, ErrReviewColumns) || rev != nil {
-			t.Fatalf("without %v: review %+v, err %v; want %v", missing, rev, err, ErrReviewColumns)
-		}
-		for _, col := range reviewRequired {
-			if named := strings.Contains(err.Error(), col); named != slices.Contains(missing, col) {
-				t.Errorf("without %v the error is %q; it must name the missing columns and no other", missing, err)
-			}
-		}
-	}
-}
-
 func TestReadReviewRefusesAColumnThatIsThereTwice(t *testing.T) {
 	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
 	path := writeReviewOf(t, e)
@@ -614,40 +508,6 @@ func TestGuardedValuesReadBackAsTheyWere(t *testing.T) {
 	}
 }
 
-func TestReviewWritesNoCellASpreadsheetWouldRun(t *testing.T) {
-	for _, c := range formulaStarts {
-		if c == '\t' || c == '\r' {
-			continue // not in a tag once it is read, nor at the start of a path
-		}
-		danger := string(c) + "cmd|' /C calc'!A0"
-		e := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: danger, Label: danger})
-		e.Artist, e.Title, e.Matched, e.Source, e.Note = danger, danger, danger, danger, danger
-		e.OtherStyles = []string{danger}
-		e.Old.Year, e.File.Label, e.Planned.Artist, e.Planned.Title = danger, danger, danger, danger
-		e.Old.Label = "" // the library's; so that the label may be proposed
-
-		path := writeReviewOf(t, e)
-		s := openSheet(t, path)
-		for _, cell := range s.rows[0] {
-			if cell != "" && strings.ContainsRune(formulaStarts, rune(cell[0])) {
-				t.Errorf("the cell %q starts as a formula does", cell)
-			}
-		}
-		// The band and the score are the only cells that are not the value.
-		if n := strings.Count(strings.Join(s.rows[0], "\n"), danger); n < 11 {
-			t.Errorf("the value is in %d cells; the test expects it in at least 11", n)
-		}
-		accept(t, s, 0)
-		s.save(t, path)
-		got := oneAccepted(t, mustReadReview(t, path, AllFields()))
-		if got.New != e.New || got.Old != e.Old || got.File != e.File || !got.Planned.same(e.Planned) ||
-			got.Artist != danger || got.Title != danger || got.Matched != danger || got.Source != danger || got.Note != danger ||
-			!slices.Equal(got.OtherStyles, e.OtherStyles) {
-			t.Errorf("read back %+v, want %+v", got, e)
-		}
-	}
-}
-
 func TestReviewModificationTimeRoundTripsExactly(t *testing.T) {
 	// Kept to the nanosecond, whatever zone the time is expressed in and
 	// whatever zone it is read in.
@@ -691,11 +551,531 @@ func TestReviewModificationTimeRoundTripsExactly(t *testing.T) {
 	if !got.Planned.ModTime.Equal(e.Planned.ModTime) || got.Planned.ModTime.UnixNano() != e.Planned.ModTime.UnixNano() {
 		t.Errorf("modification time %v read back as %v", e.Planned.ModTime, got.Planned.ModTime)
 	}
-	mustApply(t, got)
+	mustApply(t, got.Entry)
 }
 
 func isNumber(s string) bool {
 	return strings.Trim(s, "0123456789.-+eE") == ""
+}
+
+// recheck gives row the check of its cells as they now are, as someone would
+// who worked the check out again after changing a checked cell.
+func recheck(t *testing.T, s *sheet, row int) {
+	t.Helper()
+	s.set(t, row, colCheck, reviewCheck(func(col string) string { return unguarded(s.get(t, row, col)) }))
+}
+
+func TestReviewRowProblems(t *testing.T) {
+	generic := Fields{Genre: GenericGenres[0]}
+	techno := Fields{Genre: "Techno"}
+	// rechecked changes a checked cell and the check with it: what is left to
+	// stop the row is the rule the case is about.
+	rechecked := func(col, value string) func(s *sheet) {
+		return func(s *sheet) {
+			s.set(t, 0, col, value)
+			recheck(t, s, 0)
+		}
+	}
+	newGenre := func(value string) func(s *sheet) {
+		return func(s *sheet) { s.set(t, 0, colNewGenre, value) }
+	}
+	cases := []struct {
+		name   string
+		file   Fields         // what the file holds
+		add    Fields         // what the plan proposes
+		entry  func(e *Entry) // changes to the entry before it is written
+		edit   func(s *sheet) // what the person does, besides accepting
+		fields FieldSet       // AllFields when not set
+		want   string
+	}{
+		{name: "a decision that is not known", file: generic, add: techno,
+			edit: func(s *sheet) { s.set(t, 0, colDecision, "maybe") }, want: ProblemDecision},
+		{name: "every proposed value blanked", file: generic, add: Fields{Genre: "Techno", Year: "2001"},
+			edit: func(s *sheet) { s.set(t, 0, colNewGenre, ""); s.set(t, 0, colNewYear, "  ") }, want: ProblemNothingProposed},
+		{name: "a genre over a specific one", file: techno, add: Fields{Label: "Test Label"},
+			edit: newGenre("House"), want: ProblemWriteRule},
+		{name: "a genre over a specific one of the library", file: generic, add: Fields{Label: "Test Label"},
+			entry: func(e *Entry) { e.Old.Genre = "Deep Tech" },
+			edit:  newGenre("House"), want: ProblemWriteRule},
+		{name: "a genre over a specific one in the file alone", file: techno, add: Fields{Label: "Test Label"},
+			entry: func(e *Entry) { e.Old.Genre = GenericGenres[0] },
+			edit:  newGenre("House"), want: ProblemWriteRule},
+		{name: "a label over one", file: Fields{Label: "Kept"}, add: techno,
+			edit: func(s *sheet) { s.set(t, 0, colNewLabel, "Other") }, want: ProblemWriteRule},
+		{name: "a label over the library's", file: Fields{}, add: techno,
+			entry: func(e *Entry) { e.Old.Label = "Kept In The Library" },
+			edit:  func(s *sheet) { s.set(t, 0, colNewLabel, "Other") }, want: ProblemWriteRule},
+		{name: "a label over one in the file alone", file: Fields{Label: "Kept"}, add: techno,
+			entry: func(e *Entry) { e.Old.Label = "" },
+			edit:  func(s *sheet) { s.set(t, 0, colNewLabel, "Other") }, want: ProblemWriteRule},
+		{name: "a year over one", file: Fields{Year: "1999"}, add: techno,
+			edit: func(s *sheet) { s.set(t, 0, colNewYear, "2001") }, want: ProblemWriteRule},
+		{name: "a year over one in the file alone", file: Fields{Year: "1999"}, add: techno,
+			entry: func(e *Entry) { e.Old.Year = "" },
+			edit:  func(s *sheet) { s.set(t, 0, colNewYear, "2001") }, want: ProblemWriteRule},
+		{name: "a field the run does not work on", file: generic, add: Fields{Genre: "Techno", Label: "Test Label"},
+			fields: FieldSet{Genre: true}, want: ProblemFieldNotChosen},
+		{name: "a generic genre", file: generic, add: techno,
+			edit: newGenre(strings.ToLower(GenericGenres[1])), want: ProblemGenericGenre},
+		{name: "a generic genre with an accent and a mark", file: generic, add: techno,
+			edit: newGenre(strings.Replace(GenericGenres[0], "a", "á", 1) + "!"), want: ProblemGenericGenre},
+		{name: "a generic genre with a space that cannot be seen", file: generic, add: techno,
+			edit: newGenre(GenericGenres[0][:2] + "\u200b" + GenericGenres[0][2:]), want: ReasonInvalidValue},
+		{name: "a generic genre with a letter of another alphabet", file: generic, add: techno,
+			edit: newGenre(strings.Replace(GenericGenres[0], "a", "\u0430", 1)), want: ReasonInvalidValue},
+		{name: "a value with no letter or digit", file: generic, add: techno,
+			edit: func(s *sheet) { s.set(t, 0, colNewLabel, "?!") }, want: ReasonInvalidValue},
+		{name: "a year that is not one", file: generic, add: techno,
+			edit: func(s *sheet) { s.set(t, 0, colNewYear, "20011") }, want: ReasonInvalidValue},
+		{name: "a year before any release", file: generic, add: techno,
+			edit: func(s *sheet) { s.set(t, 0, colNewYear, strconv.Itoa(mbMinYear-1)) }, want: ReasonInvalidValue},
+		{name: "a year that has not come", file: generic, add: techno,
+			edit: func(s *sheet) { s.set(t, 0, colNewYear, strconv.Itoa(time.Now().Year()+mbYearsAhead+1)) }, want: ReasonInvalidValue},
+		{name: "a genre read as a number", file: generic, add: techno,
+			edit: newGenre("17"), want: ReasonInvalidValue},
+		{name: "a row with no file state", file: generic, add: techno,
+			edit: rechecked(colFileMtime, mtimeCell(time.Time{})), want: ReasonNoIdentity},
+		{name: "a path that is not whole", file: generic, add: techno,
+			edit: rechecked(colPath, "t.mp3"), want: ProblemPath},
+		{name: "a path that is not plain", file: generic, add: techno,
+			edit: func(s *sheet) {
+				p := s.get(t, 0, colPath)
+				rechecked(colPath, filepath.Dir(p)+string(filepath.Separator)+"."+string(filepath.Separator)+filepath.Base(p))(s)
+			}, want: ProblemPath},
+		{name: "a size that is not a number", file: generic, add: techno,
+			edit: rechecked(colFileSize, "1E+05"), want: ProblemPlanColumns},
+		{name: "a size with a zero before it", file: generic, add: techno,
+			edit: func(s *sheet) { rechecked(colFileSize, "0"+s.get(t, 0, colFileSize))(s) }, want: ProblemPlanColumns},
+		{name: "a time that is not one", file: generic, add: techno,
+			edit: rechecked(colFileMtime, "45000.5"), want: ProblemPlanColumns},
+		{name: "a row cut short", file: generic, add: techno,
+			edit: func(s *sheet) { s.rows[0] = s.rows[0][:s.col(t, colPath)+1] }, want: ProblemPlanColumns},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := mediumFor(t, tc.file, tc.add)
+			if tc.entry != nil {
+				tc.entry(&e)
+			}
+			path := writeReviewOf(t, e)
+			s := openSheet(t, path)
+			accept(t, s, 0)
+			if tc.edit != nil {
+				tc.edit(s)
+			}
+			s.save(t, path)
+			fields := tc.fields
+			if fields == (FieldSet{}) {
+				fields = AllFields()
+			}
+			p := oneProblem(t, mustReadReview(t, path, fields), tc.want)
+			if p.Row != 2 || p.Name != e.Path {
+				t.Errorf("problem at row %d named %q; want row 2 (the header is row 1) named by the track column", p.Row, p.Name)
+			}
+		})
+	}
+}
+
+// The rechecked cases above would prove nothing if a recheck alone made a
+// row a problem.
+func TestReviewTakesARowWhoseCheckWasWorkedOutAgain(t *testing.T) {
+	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+	got := oneAccepted(t, reviewed(t, func(s *sheet) {
+		accept(t, s, 0)
+		s.set(t, 0, colFileTitle, "Another Title")
+		recheck(t, s, 0)
+	}, e))
+	if got.Planned.Title == e.Planned.Title {
+		t.Error("the changed cell was not read")
+	}
+}
+
+// The columns the check must cover, named here one by one: the list the code
+// goes by (reviewChecked) is held to this one, not the other way round.
+var mustBeChecked = []string{
+	colPath,
+	colCurrentGenre, colCurrentLabel, colCurrentYear,
+	colOtherStyles,
+	colProposedGenre, colProposedLabel, colProposedYear,
+	colFileGenre, colFileLabel, colFileYear,
+	colFileArtist, colFileTitle, colFileSize, colFileMtime,
+}
+
+// Every column the entry is rebuilt from is held to what was written: a cell
+// a spreadsheet reformatted, or one a person changed (the current genre
+// blanked, say, to get a genre written over a specific one), is a problem.
+func TestReviewRefusesARowWhosePlanColumnsChanged(t *testing.T) {
+	for _, col := range mustBeChecked {
+		if !slices.Contains(reviewChecked, col) {
+			t.Errorf("%s is not under the check", col)
+		}
+	}
+	if len(reviewChecked) != len(mustBeChecked) {
+		t.Errorf("the check covers %v; the test knows %v", reviewChecked, mustBeChecked)
+	}
+	// Two rows that are fine as they stand, which between them have a value
+	// in every checked cell.
+	shapes := map[string]func(t *testing.T) Entry{
+		"all proposed": func(t *testing.T) Entry {
+			e := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: "House", Label: "Test Label", Year: "2001"})
+			e.OtherStyles = []string{"Acid"}
+			return e
+		},
+		"label and year kept": func(t *testing.T) Entry {
+			return mediumFor(t, Fields{Genre: GenericGenres[0], Label: "Kept", Year: "1999"}, Fields{Genre: "House"})
+		},
+	}
+	for _, col := range append([]string{colCheck}, mustBeChecked...) {
+		blanked := false
+		for shape, entry := range shapes {
+			for name, change := range map[string]func(string) string{
+				"changed": func(v string) string { return v + "1" },
+				"blanked": func(string) string { return "" },
+			} {
+				t.Run(col+" "+name+", "+shape, func(t *testing.T) {
+					e := entry(t)
+					path := writeReviewOf(t, e)
+					s := openSheet(t, path)
+					accept(t, s, 0)
+					before := s.get(t, 0, col)
+					if change(before) == before {
+						t.Skip("the cell is empty in this row")
+					}
+					blanked = blanked || name == "blanked"
+					s.save(t, path)
+					oneAccepted(t, mustReadReview(t, path, AllFields())) // fine until the cell changes
+					s.set(t, 0, col, change(before))
+					s.save(t, path)
+					oneProblem(t, mustReadReview(t, path, AllFields()), ProblemPlanColumns)
+				})
+			}
+		}
+		if !blanked {
+			t.Errorf("%s was never blanked: no row of the test has a value there", col)
+		}
+	}
+}
+
+// The check tells values apart by where each ends: the same characters
+// divided otherwise between two cells are another row.
+func TestReviewCheckKeepsCellsApart(t *testing.T) {
+	a, b := reviewChecked[0], reviewChecked[1]
+	check := func(first, second string) string {
+		return reviewCheck(func(col string) string {
+			switch col {
+			case a:
+				return first
+			case b:
+				return second
+			}
+			return ""
+		})
+	}
+	if check("ab", "c") == check("a", "bc") || check("", "abc") == check("abc", "") {
+		t.Error("two rows of different cells have one check")
+	}
+	if got := check("ab", "c"); !strings.HasPrefix(got, checkPrefix) || len(got) != len(checkPrefix)+checkHexLen || isNumber(got) {
+		t.Errorf("check %q", got)
+	}
+}
+
+func TestParseSizeReadsOnlyWhatIsWritten(t *testing.T) {
+	for _, n := range []int64{0, 7, 92, 1 << 40} {
+		if got, ok := parseSize(strconv.FormatInt(n, 10)); !ok || got != n {
+			t.Errorf("parseSize of %d = %d, %v", n, got, ok)
+		}
+	}
+	for _, bad := range []string{"", "007", "+7", "-7", "-0", " 7", "7 ", "7.0", "1E+05", "0x10"} {
+		if got, ok := parseSize(bad); ok {
+			t.Errorf("parseSize(%q) = %d; only the form written may be read", bad, got)
+		}
+	}
+}
+
+// The known decisions, named here one by one.
+func TestReviewDecisionsAreExactlyTheKnownOnes(t *testing.T) {
+	if want := []string{DecisionAccept, decisionYes, decisionY}; !slices.Equal(acceptValues, want) {
+		t.Errorf("accept values %v, want %v", acceptValues, want)
+	}
+	if want := []string{DecisionSkip, decisionNo, decisionN}; !slices.Equal(skipValues, want) {
+		t.Errorf("skip values %v, want %v", skipValues, want)
+	}
+	// What a spreadsheet makes of a tick box, what crosses a row out, and
+	// what only sounds like yes.
+	for _, decision := range []string{"1", "TRUE", "ok", "x", "X", "0", "accepted", DecisionAccept + " " + DecisionAccept} {
+		e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+		rev := reviewed(t, func(s *sheet) { s.set(t, 0, colDecision, decision) }, e)
+		if p := oneProblem(t, rev, ProblemDecision); !strings.Contains(p.Reason, decision) {
+			t.Errorf("the problem %q does not show the decision %q", p.Reason, decision)
+		}
+	}
+}
+
+// What sorting one column, or deleting a cell so that the rest moves up, does
+// to a review file: each row's new value is now another row's. Both rows are
+// still accepted (the values are ones that may be written), and each says
+// that it is not what the plan proposed for it.
+func TestReviewMarksValuesThatMovedToAnotherRow(t *testing.T) {
+	a := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: "Techno", Label: "Label A", Year: "2001"})
+	b := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: "Bossa Nova", Label: "Label B", Year: "1964"})
+	a.OtherStyles, b.OtherStyles = []string{"Acid"}, []string{"Samba"}
+	proposed := map[string]Fields{a.Path: a.New, b.Path: b.New}
+
+	for name, moved := range map[string]struct {
+		cols []string
+		want FieldSet
+	}{
+		"the genres":   {[]string{colNewGenre}, FieldSet{Genre: true}},
+		"the labels":   {[]string{colNewLabel}, FieldSet{Label: true}},
+		"every value":  {[]string{colNewGenre, colNewLabel, colNewYear}, AllFields()},
+		"the decision": {[]string{colDecision}, FieldSet{}}, // both rows are accepted: nothing to see
+	} {
+		t.Run(name, func(t *testing.T) {
+			rev := reviewed(t, func(s *sheet) {
+				accept(t, s, 0)
+				accept(t, s, 1)
+				for _, col := range moved.cols {
+					first := s.get(t, 0, col)
+					s.set(t, 0, col, s.get(t, 1, col))
+					s.set(t, 1, col, first)
+				}
+			}, a, b)
+			if len(rev.Accepted) != 2 || len(rev.Problems) != 0 {
+				t.Fatalf("accepted %+v, problems %+v", rev.Accepted, rev.Problems)
+			}
+			for _, got := range rev.Accepted {
+				if got.Proposed != proposed[got.Path] {
+					t.Errorf("proposed %+v, want what the plan proposed for this file, %+v", got.Proposed, proposed[got.Path])
+				}
+				if got.Edited() != moved.want {
+					t.Errorf("edited %+v, want %+v (New %+v, proposed %+v)", got.Edited(), moved.want, got.New, got.Proposed)
+				}
+				// Another row's genre is not one this row's release offered.
+				if got.GenreNotOffered() != moved.want.Genre {
+					t.Errorf("genre not offered = %v for %q", got.GenreNotOffered(), got.New.Genre)
+				}
+			}
+			entries := rev.Entries()
+			if len(entries) != 2 || entries[0].Path != rev.Accepted[0].Path || entries[1].New != rev.Accepted[1].New {
+				t.Errorf("Entries() = %+v", entries)
+			}
+		})
+	}
+}
+
+// A genre that is neither the proposal nor one of the other styles is
+// allowed, and remarked on.
+func TestReviewRemarksOnAGenreThatWasNotOffered(t *testing.T) {
+	e := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: "Techno"})
+	e.OtherStyles = []string{"Acid", "Hard Techno"}
+	for genre, notOffered := range map[string]bool{"Techno": false, "Acid": false, "Hard Techno": false, "Minimal": true, "acid": true} {
+		got := oneAccepted(t, reviewed(t, func(s *sheet) {
+			accept(t, s, 0)
+			s.set(t, 0, colNewGenre, genre)
+		}, e))
+		if got.GenreNotOffered() != notOffered || got.Edited().Genre != (genre != e.New.Genre) {
+			t.Errorf("%q: not offered %v, edited %+v", genre, got.GenreNotOffered(), got.Edited())
+		}
+	}
+	// Blanking the genre is an edit and nothing more.
+	e.New.Year = "2001"
+	got := oneAccepted(t, reviewed(t, func(s *sheet) {
+		accept(t, s, 0)
+		s.set(t, 0, colNewGenre, "")
+	}, e))
+	if got.GenreNotOffered() || !got.Edited().Genre {
+		t.Errorf("a blanked genre: not offered %v, edited %+v", got.GenreNotOffered(), got.Edited())
+	}
+}
+
+// A proposed value that a spreadsheet took for a number or a date and saved
+// in its own form is not what the plan proposed any more, and says so.
+func TestReviewMarksAValueTheSpreadsheetReformatted(t *testing.T) {
+	for proposed, saved := range map[string]string{"007": "7", "1E3": "1.00E+03", "3/4": "03-Apr"} {
+		e := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: "Techno", Label: proposed})
+		got := oneAccepted(t, reviewed(t, func(s *sheet) {
+			accept(t, s, 0)
+			if s.get(t, 0, colNewLabel) != proposed {
+				t.Fatalf("the label cell is %q", s.get(t, 0, colNewLabel))
+			}
+			s.set(t, 0, colNewLabel, saved)
+		}, e))
+		if got.New.Label != saved || got.Proposed.Label != proposed || got.Edited() != (FieldSet{Label: true}) {
+			t.Errorf("label %q saved as %q: New %q, proposed %q, edited %+v", proposed, saved, got.New.Label, got.Proposed.Label, got.Edited())
+		}
+	}
+}
+
+// A new_ cell that is not the proposal is taken as it stands: what looks like
+// a guarded formula, typed by a person, is not quietly made into the formula.
+func TestReviewTakesATypedCellExactly(t *testing.T) {
+	typed := formulaGuard + "=1+1"
+	e := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: "Techno"})
+	got := oneAccepted(t, reviewed(t, func(s *sheet) {
+		accept(t, s, 0)
+		s.set(t, 0, colNewGenre, " "+typed+" ")
+	}, e))
+	if got.New.Genre != typed || !got.Edited().Genre || !got.GenreNotOffered() {
+		t.Errorf("genre %q, want %q exactly, marked as edited and not offered", got.New.Genre, typed)
+	}
+}
+
+func TestReviewDuplicatesAreToldByTheFoldedPath(t *testing.T) {
+	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+	for name, respell := range map[string]func(string) string{
+		"other case": func(p string) string {
+			return filepath.Join(filepath.Dir(p), strings.ToUpper(filepath.Base(p)))
+		},
+		"not plain": func(p string) string {
+			return filepath.Dir(p) + string(filepath.Separator) + "." + string(filepath.Separator) + filepath.Base(p)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rev := reviewed(t, func(s *sheet) {
+				s.rows = append(s.rows, slices.Clone(s.rows[0]))
+				respelled := respell(s.get(t, 1, colPath))
+				if respelled == s.get(t, 1, colPath) {
+					t.Fatal("the path is spelled as before")
+				}
+				s.set(t, 1, colPath, respelled)
+				recheck(t, s, 1)
+				accept(t, s, 0)
+				accept(t, s, 1)
+			}, e)
+			if len(rev.Accepted) != 1 || len(rev.Problems) != 1 || rev.Problems[0].Reason != ProblemDuplicate || rev.Problems[0].Row != 3 {
+				t.Errorf("accepted %+v, problems %+v; want the second spelling of the file a duplicate", rev.Accepted, rev.Problems)
+			}
+		})
+	}
+}
+
+func TestReadReviewNamesTheColumnsThatAreMissing(t *testing.T) {
+	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+	for _, missing := range [][]string{{colDecision}, {colPath, colFileMtime}, {colCheck}, {colNewGenre}, {colProposedGenre}, {colOtherStyles}, {colCurrentYear}, reviewRequired} {
+		path := writeReviewOf(t, e)
+		s := openSheet(t, path)
+		for _, col := range missing {
+			removeColumn(t, s, col)
+		}
+		s.save(t, path)
+		rev, err := ReadReview(path, AllFields())
+		if !errors.Is(err, ErrReviewColumns) || rev != nil {
+			t.Fatalf("without %v: review %+v, err %v; want %v", missing, rev, err, ErrReviewColumns)
+		}
+		// The names come last in the error, after a colon.
+		text := err.Error()
+		named := strings.Split(text[strings.LastIndex(text, ": ")+2:], ", ")
+		slices.Sort(named)
+		want := slices.Sorted(slices.Values(missing))
+		if !slices.Equal(named, want) {
+			t.Errorf("without %v the error names %v", missing, named)
+		}
+	}
+}
+
+func TestReadReviewMustBeToldTheFields(t *testing.T) {
+	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+	path := writeReviewOf(t, e)
+	s := openSheet(t, path)
+	accept(t, s, 0)
+	s.save(t, path)
+	if rev, err := ReadReview(path, FieldSet{}); !errors.Is(err, ErrReviewNoFields) || rev != nil {
+		t.Errorf("with no fields: review %+v, err %v; want %v", rev, err, ErrReviewNoFields)
+	}
+}
+
+func TestReadReviewRefusesAFileTooLargeToBeOne(t *testing.T) {
+	path := filepath.Join(t.TempDir(), reviewName)
+	writeRaw(t, path, []byte(strings.Join(reviewHeader, ",")+"\n"))
+	if err := os.Truncate(path, maxReviewBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadReview(path, AllFields()); errors.Is(err, ErrReviewTooLarge) {
+		t.Errorf("a file of exactly the largest size: %v", err)
+	}
+	if err := os.Truncate(path, maxReviewBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if rev, err := ReadReview(path, AllFields()); !errors.Is(err, ErrReviewTooLarge) || rev != nil {
+		t.Errorf("review %+v, err %v; want %v", rev, err, ErrReviewTooLarge)
+	}
+}
+
+// ProposalProblem is the rules of a row's new values, for the caller to ask
+// again with the library as it is now.
+func TestProposalProblemAgainstTheValuesAsTheyAreNow(t *testing.T) {
+	generic := Fields{Genre: GenericGenres[0]}
+	proposed := Fields{Genre: "Techno", Year: "2001"}
+	for name, tc := range map[string]struct {
+		proposed, current, file Fields
+		fields                  FieldSet
+		want                    string
+	}{
+		"nothing in the way":              {proposed, generic, generic, AllFields(), ""},
+		"nothing at all there":            {proposed, Fields{}, Fields{}, AllFields(), ""},
+		"a genre given in rekordbox":      {proposed, Fields{Genre: "Deep Tech"}, generic, AllFields(), ProblemWriteRule},
+		"a year given in rekordbox":       {proposed, Fields{Year: "1999"}, generic, AllFields(), ProblemWriteRule},
+		"a label given, none proposed":    {proposed, Fields{Label: "Kept"}, generic, AllFields(), ""},
+		"a genre in the file alone":       {proposed, generic, Fields{Genre: "Deep Tech"}, AllFields(), ProblemWriteRule},
+		"a field not worked on":           {proposed, generic, generic, FieldSet{Genre: true}, ProblemFieldNotChosen},
+		"no fields":                       {proposed, generic, generic, FieldSet{}, ProblemFieldNotChosen},
+		"nothing proposed":                {Fields{}, generic, generic, AllFields(), ProblemNothingProposed},
+		"a generic genre":                 {generic, Fields{}, Fields{}, AllFields(), ProblemGenericGenre},
+		"a value that cannot be written":  {Fields{Year: "20011"}, generic, generic, AllFields(), ReasonInvalidValue},
+		"a kept value, also not writable": {Fields{Year: "20011"}, Fields{Year: "1999"}, generic, AllFields(), ProblemWriteRule},
+	} {
+		got := ProposalProblem(tc.proposed, tc.current, tc.file, tc.fields)
+		if got != tc.want && !strings.HasPrefix(got, tc.want+": ") || tc.want == "" && got != "" {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestMixedAlphabets(t *testing.T) {
+	for s, want := range map[string]bool{
+		"Dance": false, "D\u0430nce": true, "\u0394ance": true,
+		"Гост Zvuk":   false, // a Cyrillic word and a Latin one
+		"Drum & Bass": false, "": false, "2001": false,
+	} {
+		if got := mixedAlphabets(s); got != want {
+			t.Errorf("mixedAlphabets(%q) = %v", s, got)
+		}
+	}
+}
+
+func TestReviewWritesNoCellASpreadsheetWouldRun(t *testing.T) {
+	for _, c := range formulaStarts {
+		if c == '\t' || c == '\r' {
+			continue // not in a tag once it is read, nor at the start of a path
+		}
+		danger := string(c) + "cmd|' /C calc'!A0"
+		e := mediumFor(t, Fields{Genre: GenericGenres[0]}, Fields{Genre: danger})
+		e.Artist, e.Title, e.Matched, e.Source, e.Note = danger, danger, danger, danger, danger
+		e.OtherStyles = []string{danger}
+		e.Old.Label, e.Old.Year, e.File.Label, e.Planned.Artist, e.Planned.Title = danger, danger, danger, danger, danger
+
+		path := writeReviewOf(t, e)
+		s := openSheet(t, path)
+		for _, cell := range s.rows[0] {
+			if cell != "" && strings.ContainsRune(formulaStarts, rune(cell[0])) {
+				t.Errorf("the cell %q starts as a formula does", cell)
+			}
+		}
+		if n := strings.Count(strings.Join(s.rows[0], "\n"), danger); n < 13 {
+			t.Errorf("the value is in %d cells; the test expects it in at least 13", n)
+		}
+		accept(t, s, 0)
+		s.save(t, path)
+		got := oneAccepted(t, mustReadReview(t, path, AllFields()))
+		if got.New != e.New || got.Old != e.Old || got.File != e.File || !got.Planned.same(e.Planned) ||
+			got.Artist != danger || got.Title != danger || got.Matched != danger || got.Source != danger || got.Note != danger ||
+			!slices.Equal(got.OtherStyles, e.OtherStyles) {
+			t.Errorf("read back %+v, want %+v", got, e)
+		}
+		if got.Proposed != e.New || got.Edited() != (FieldSet{}) {
+			t.Errorf("a guarded proposal left alone reads as edited: New %+v, proposed %+v", got.New, got.Proposed)
+		}
+	}
 }
 
 func TestWriteReviewWritesOnlyMediumEntries(t *testing.T) {
@@ -709,9 +1089,9 @@ func TestWriteReviewWritesOnlyMediumEntries(t *testing.T) {
 
 	music := filepath.Dir(medium.Path)
 	path := filepath.Join(t.TempDir(), reviewName)
-	n, err := WriteReview(path, &Plan{Entries: []Entry{strong, medium, weak}}, music)
-	if err != nil || n != 1 {
-		t.Fatalf("wrote %d, err %v", n, err)
+	n, left, err := WriteReview(path, &Plan{Entries: []Entry{strong, medium, weak}}, music)
+	if err != nil || n != 1 || len(left) != 0 {
+		t.Fatalf("wrote %d, left %+v, err %v", n, left, err)
 	}
 	if !bytes.HasPrefix(mustRead(t, path), []byte(utf8BOM)) {
 		t.Error("the file has no byte-order mark, and Excel would not read it as UTF-8")
@@ -721,28 +1101,32 @@ func TestWriteReviewWritesOnlyMediumEntries(t *testing.T) {
 		t.Fatalf("header %v, %d rows; want the header and the one medium entry", s.header, len(s.rows))
 	}
 	for col, want := range map[string]string{
-		colDecision:     "",
-		colTrack:        filepath.Base(medium.Path), // from the music folder down
-		colArtist:       medium.Artist,
-		colTitle:        medium.Title,
-		colMatched:      medium.Matched,
-		colBand:         BandMedium.String(),
-		colSource:       medium.Source,
-		colCurrentGenre: medium.Old.Genre,
-		colNewGenre:     medium.New.Genre,
-		colOtherStyles:  strings.Join(medium.OtherStyles, alsoSeparator),
-		colCurrentLabel: medium.Old.Label, // the library's, apart from the file's
-		colFileLabel:    medium.File.Label,
-		colNewLabel:     "",
-		colCurrentYear:  "",
-		colNewYear:      medium.New.Year,
-		colNote:         medium.Note,
-		colPath:         medium.Path,
-		colFileGenre:    medium.File.Genre,
-		colFileYear:     "",
-		colFileArtist:   medium.Planned.Artist,
-		colFileTitle:    medium.Planned.Title,
-		colFileMtime:    mtimeCell(medium.Planned.ModTime),
+		colDecision:      "",
+		colTrack:         filepath.Base(medium.Path), // from the music folder down
+		colArtist:        medium.Artist,
+		colTitle:         medium.Title,
+		colMatched:       medium.Matched,
+		colBand:          BandMedium.String(),
+		colSource:        medium.Source,
+		colCurrentGenre:  medium.Old.Genre,
+		colNewGenre:      medium.New.Genre,
+		colOtherStyles:   strings.Join(medium.OtherStyles, alsoSeparator),
+		colCurrentLabel:  medium.Old.Label, // the library's, apart from the file's
+		colFileLabel:     medium.File.Label,
+		colNewLabel:      "",
+		colCurrentYear:   "",
+		colNewYear:       medium.New.Year,
+		colNote:          medium.Note,
+		colPath:          medium.Path,
+		colProposedGenre: medium.New.Genre,
+		colProposedLabel: "",
+		colProposedYear:  medium.New.Year,
+		colFileGenre:     medium.File.Genre,
+		colFileYear:      "",
+		colFileArtist:    medium.Planned.Artist,
+		colFileTitle:     medium.Planned.Title,
+		colFileSize:      strconv.FormatInt(medium.Planned.Size, 10),
+		colFileMtime:     mtimeCell(medium.Planned.ModTime),
 	} {
 		if got := s.get(t, 0, col); got != want {
 			t.Errorf("%s = %q, want %q", col, got, want)
@@ -757,15 +1141,27 @@ func TestWriteReviewWritesOnlyMediumEntries(t *testing.T) {
 		t.Errorf("column order %v", reviewHeader)
 	}
 	wantOnlyFile(t, filepath.Dir(path), reviewName)
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != reviewFileMode {
-		t.Errorf("mode %v, err %v", info.Mode(), err)
+	wantOwnersAlone(t, path)
+}
+
+// wantOwnersAlone fails the test unless the file at path has the review
+// file's mode, which gives nobody but the owner anything.
+func wantOwnersAlone(t *testing.T, path string) {
+	t.Helper()
+	const others = 0o077
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != reviewFileMode || reviewFileMode&others != 0 {
+		t.Errorf("mode %v; the file holds whole paths and is the owner's alone", info.Mode())
 	}
 }
 
 func TestWriteReviewShowsTheWholePathOutsideTheMusicFolder(t *testing.T) {
 	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
 	path := filepath.Join(t.TempDir(), reviewName)
-	if _, err := WriteReview(path, &Plan{Entries: []Entry{e}}, t.TempDir()); err != nil {
+	if _, _, err := WriteReview(path, &Plan{Entries: []Entry{e}}, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	if got := openSheet(t, path).get(t, 0, colTrack); got != e.Path {
@@ -778,9 +1174,67 @@ func TestWriteReviewWithNoMediumEntriesWritesNoFile(t *testing.T) {
 	strong.Band = BandStrong
 	dir := t.TempDir()
 	for _, p := range []*Plan{{}, {Entries: []Entry{strong}}} {
-		if n, err := WriteReview(filepath.Join(dir, reviewName), p, ""); n != 0 || err != nil {
-			t.Errorf("wrote %d, err %v", n, err)
+		if n, left, err := WriteReview(filepath.Join(dir, reviewName), p, ""); n != 0 || err != nil || len(left) != 0 {
+			t.Errorf("wrote %d, left %+v, err %v", n, left, err)
 		}
+	}
+	wantOnlyFile(t, dir, "")
+}
+
+// A row that could never be accepted is not written, and is handed back with
+// the reason.
+func TestWriteReviewLeavesOutRowsThatCouldNeverBeAccepted(t *testing.T) {
+	good := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+	bad := map[string]struct {
+		change func(e *Entry)
+		reason string
+	}{
+		"a path that is not whole": {func(e *Entry) { e.Path = filepath.Base(e.Path) }, ProblemPath},
+		"a path that is not plain": {func(e *Entry) {
+			e.Path = filepath.Dir(e.Path) + string(filepath.Separator) + string(filepath.Separator) + filepath.Base(e.Path)
+		}, ProblemPath},
+		"no file state":                    {func(e *Entry) { e.Planned = FileState{} }, ReasonNoIdentity},
+		"a line break in the path":         {func(e *Entry) { e.Path += "\n" }, ProblemLineBreak},
+		"a carriage return in a tag":       {func(e *Entry) { e.Planned.Title = "Two\rLines" }, ProblemLineBreak},
+		"a line break in the other styles": {func(e *Entry) { e.OtherStyles = []string{"Acid\r\nHouse"} }, ProblemLineBreak},
+		"a line break in what is proposed": {func(e *Entry) { e.New.Label = "Two\nLines" }, ProblemLineBreak},
+		"a line break in a current value":  {func(e *Entry) { e.Old.Label = "Two\nLines" }, ProblemLineBreak},
+	}
+	entries := []Entry{good}
+	want := map[string]string{}
+	for _, tc := range bad {
+		e := mediumFor(t, Fields{}, Fields{Genre: "House"})
+		tc.change(&e)
+		entries = append(entries, e)
+		want[e.Path] = tc.reason
+	}
+	if len(want) != len(bad) {
+		t.Fatal("two cases have one path")
+	}
+
+	path := filepath.Join(t.TempDir(), reviewName)
+	n, left, err := WriteReview(path, &Plan{Entries: entries}, "")
+	if err != nil || n != 1 || len(left) != len(bad) {
+		t.Fatalf("wrote %d, left %+v, err %v; want the one good row written and %d left", n, left, err, len(bad))
+	}
+	for _, l := range left {
+		if reason := want[l.Path]; l.Reason != reason && !strings.HasPrefix(l.Reason, reason+": ") {
+			t.Errorf("%q left for %q, want %q", l.Path, l.Reason, reason)
+		}
+		if l.Name != cell(l.Path) {
+			t.Errorf("name %q, want the track as it is shown", l.Name)
+		}
+	}
+	s := openSheet(t, path)
+	if len(s.rows) != 1 || s.get(t, 0, colPath) != good.Path {
+		t.Errorf("rows %v; want only the good one", s.rows)
+	}
+
+	// With nothing left to write there is no file.
+	dir := t.TempDir()
+	n, left, err = WriteReview(filepath.Join(dir, reviewName), &Plan{Entries: entries[1:]}, "")
+	if err != nil || n != 0 || len(left) != len(bad) {
+		t.Errorf("wrote %d, left %d, err %v", n, len(left), err)
 	}
 	wantOnlyFile(t, dir, "")
 }
@@ -793,7 +1247,7 @@ func TestWriteReviewNeverReplacesAFile(t *testing.T) {
 	t.Run("a file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), reviewName)
 		writeRaw(t, path, earlier)
-		if n, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) || n != 0 {
+		if n, _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) || n != 0 {
 			t.Fatalf("wrote %d, err %v; want %v", n, err, ErrReviewExists)
 		}
 		if !bytes.Equal(mustRead(t, path), earlier) {
@@ -806,9 +1260,19 @@ func TestWriteReviewNeverReplacesAFile(t *testing.T) {
 		if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), path); err != nil {
 			t.Skip(err)
 		}
-		if _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) {
+		if _, _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) {
 			t.Fatalf("err %v; want %v", err, ErrReviewExists)
 		}
+	})
+	t.Run("a folder", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), reviewName)
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewIsFolder) || errors.Is(err, ErrReviewExists) || n != 0 {
+			t.Fatalf("wrote %d, err %v; want %v", n, err, ErrReviewIsFolder)
+		}
+		wantOnlyFile(t, path, "")
 	})
 	t.Run("a file that appears while writing", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), reviewName)
@@ -818,7 +1282,7 @@ func TestWriteReviewNeverReplacesAFile(t *testing.T) {
 			writeRaw(t, to, earlier)
 			return link(from, to)
 		}
-		if _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) {
+		if _, _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) {
 			t.Fatalf("err %v; want %v", err, ErrReviewExists)
 		}
 		if !bytes.Equal(mustRead(t, path), earlier) {
@@ -826,57 +1290,134 @@ func TestWriteReviewNeverReplacesAFile(t *testing.T) {
 		}
 		wantOnlyFile(t, filepath.Dir(path), reviewName)
 	})
+	t.Run("a folder that appears while writing", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), reviewName)
+		defer func(old func(string, string) error) { linkFile = old }(linkFile)
+		link := linkFile
+		linkFile = func(from, to string) error {
+			if err := os.Mkdir(to, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return link(from, to)
+		}
+		if _, _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewIsFolder) {
+			t.Fatalf("err %v; want %v", err, ErrReviewIsFolder)
+		}
+	})
 }
 
-// A volume without hard links (exFAT) cannot link the new file into place; it
-// is renamed there, after one more look that nothing is in the way.
+// noLinks is the errors a volume without hard links answers a link with: what
+// macOS gives, and what Linux gives.
+var noLinks = []error{syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.EPERM}
+
+// A volume without hard links (exFAT) cannot link the new file into place. It
+// is made there instead, and only if nothing is there: not by a rename, which
+// would replace a file that appeared meanwhile.
 func TestWriteReviewWithoutHardLinks(t *testing.T) {
 	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
 	plan := &Plan{Entries: []Entry{e}}
 	earlier := []byte("an earlier review")
 	defer func(old func(string, string) error) { linkFile = old }(linkFile)
 
-	path := filepath.Join(t.TempDir(), reviewName)
-	linkFile = func(string, string) error { return syscall.ENOTSUP }
-	if n, err := WriteReview(path, plan, ""); n != 1 || err != nil {
-		t.Fatalf("wrote %d, err %v", n, err)
-	}
-	wantOnlyFile(t, filepath.Dir(path), reviewName)
-	if len(openSheet(t, path).rows) != 1 {
-		t.Error("the file is not the review")
-	}
+	for _, noLink := range noLinks {
+		path := filepath.Join(t.TempDir(), reviewName)
+		linkFile = func(from, to string) error { return &os.LinkError{Op: "link", Old: from, New: to, Err: noLink} }
+		if n, _, err := WriteReview(path, plan, ""); n != 1 || err != nil {
+			t.Fatalf("%v: wrote %d, err %v", noLink, n, err)
+		}
+		wantOnlyFile(t, filepath.Dir(path), reviewName)
+		wantOwnersAlone(t, path)
+		if s := openSheet(t, path); len(s.rows) != 1 || s.get(t, 0, colPath) != e.Path {
+			t.Error("the file is not the review")
+		}
 
-	path = filepath.Join(t.TempDir(), reviewName)
-	linkFile = func(_, to string) error {
-		writeRaw(t, to, earlier)
-		return syscall.ENOTSUP
+		path = filepath.Join(t.TempDir(), reviewName)
+		linkFile = func(_, to string) error {
+			writeRaw(t, to, earlier)
+			return noLink
+		}
+		if n, _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) || n != 0 {
+			t.Fatalf("%v: wrote %d, err %v; want %v", noLink, n, err, ErrReviewExists)
+		}
+		if !bytes.Equal(mustRead(t, path), earlier) {
+			t.Error("the file that appeared was replaced")
+		}
+		wantOnlyFile(t, filepath.Dir(path), reviewName)
 	}
-	if _, err := WriteReview(path, plan, ""); !errors.Is(err, ErrReviewExists) {
-		t.Fatalf("err %v; want %v", err, ErrReviewExists)
+}
+
+// Any other failure of the link is a failure: the file is not then written
+// another way, which could replace one that appeared meanwhile.
+func TestWriteReviewDoesNotWorkRoundAFailedLink(t *testing.T) {
+	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+	plan := &Plan{Entries: []Entry{e}}
+	appeared := []byte("made by another program just now")
+	defer func(old func(string, string) error) { linkFile = old }(linkFile)
+
+	for _, failure := range []error{syscall.EIO, syscall.ENOSPC, syscall.EACCES} {
+		dir := t.TempDir()
+		linkFile = func(string, string) error { return failure }
+		if n, _, err := WriteReview(filepath.Join(dir, reviewName), plan, ""); !errors.Is(err, failure) || n != 0 {
+			t.Errorf("%v: wrote %d, err %v; want that error", failure, n, err)
+		}
+		wantOnlyFile(t, dir, "")
+
+		path := filepath.Join(t.TempDir(), reviewName)
+		linkFile = func(_, to string) error {
+			writeRaw(t, to, appeared)
+			return failure
+		}
+		if _, _, err := WriteReview(path, plan, ""); !errors.Is(err, failure) {
+			t.Errorf("%v: err %v; want that error", failure, err)
+		}
+		if !bytes.Equal(mustRead(t, path), appeared) {
+			t.Errorf("%v: the file that appeared was replaced", failure)
+		}
 	}
-	if !bytes.Equal(mustRead(t, path), earlier) {
-		t.Error("the file that appeared was replaced")
-	}
-	wantOnlyFile(t, filepath.Dir(path), reviewName)
 }
 
 func TestWriteReviewThatFailsLeavesNothingBehind(t *testing.T) {
 	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
 	plan := &Plan{Entries: []Entry{e}}
-
-	if n, err := WriteReview(filepath.Join(t.TempDir(), "no-such-folder", reviewName), plan, ""); err == nil || n != 0 {
+	if n, _, err := WriteReview(filepath.Join(t.TempDir(), "no-such-folder", reviewName), plan, ""); err == nil || n != 0 {
 		t.Errorf("into a folder that is not there: wrote %d, err %v", n, err)
 	}
+}
+
+// The file is in place and only the first name could not be removed: the row
+// count stands, and the error is one a caller can tell from a failed write.
+func TestWriteReviewSaysWhenOnlyTheFirstNameWasLeft(t *testing.T) {
+	e := mediumFor(t, Fields{}, Fields{Genre: "Techno"})
+	plan := &Plan{Entries: []Entry{e}}
+	defer func(old func(string) error) { removeTemp = old }(removeTemp)
+	removeTemp = func(string) error { return syscall.EIO }
 
 	dir := t.TempDir()
-	defer func(old func(string, string) error) { linkFile = old }(linkFile)
-	linkFile = func(string, string) error { return syscall.ENOTSUP }
-	// No hard links, and then the rename fails too.
 	path := filepath.Join(dir, reviewName)
-	defer func(old func(string, string) error) { renameFile = old }(renameFile)
-	renameFile = func(string, string) error { return syscall.EIO }
-	if n, err := WriteReview(path, plan, ""); err == nil || n != 0 {
-		t.Errorf("wrote %d, err %v; want the rename's error", n, err)
+	n, _, err := WriteReview(path, plan, "")
+	if n != 1 || !errors.Is(err, ErrReviewTempLeft) {
+		t.Fatalf("wrote %d, err %v; want the row counted and %v", n, err, ErrReviewTempLeft)
 	}
-	wantOnlyFile(t, dir, "")
+	if s := openSheet(t, path); len(s.rows) != 1 || s.get(t, 0, colPath) != e.Path {
+		t.Error("the file is not the review")
+	}
+	files, _ := os.ReadDir(dir)
+	var leftover string
+	for _, f := range files {
+		if f.Name() != reviewName {
+			leftover = f.Name()
+		}
+	}
+	if leftover == "" || !strings.HasSuffix(err.Error(), leftover) || strings.Contains(err.Error(), dir) {
+		t.Errorf("err %q; want it to end with the name left, %q, without the folder", err, leftover)
+	}
+
+	// A write that failed says so first, and then names what was left.
+	defer func(old func(string, string) error) { linkFile = old }(linkFile)
+	linkFile = func(string, string) error { return syscall.EIO }
+	dir = t.TempDir()
+	n, _, err = WriteReview(filepath.Join(dir, reviewName), plan, "")
+	if n != 0 || !errors.Is(err, syscall.EIO) || errors.Is(err, ErrReviewTempLeft) || !strings.Contains(err.Error(), msgLeftBehind) || strings.Contains(err.Error(), dir) {
+		t.Errorf("wrote %d, err %v; want the failure, then %q and the name", n, err, msgLeftBehind)
+	}
 }
