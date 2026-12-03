@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -22,10 +23,12 @@ const (
 	// promptEnd ends every question asked before files are written. Only an
 	// explicit yes after it lets a write go on.
 	promptEnd = "? [y/N] "
-	// msgConfirm takes the number of files; msgConfirmEdited also the number
-	// of them whose row was edited in the review file.
-	msgConfirm       = "Write tags to %d files"
-	msgConfirmEdited = "Write tags to %d files, %d of them with values that were changed in the review file"
+	// msgConfirm takes the files to write, as fileCount gives them.
+	msgConfirm = "Write tags to %s"
+	// msgConfirmEdited is the question for a review file with edited rows. It
+	// takes the files to write (fileCount), then the number of edited rows
+	// twice. It is not a yes-or-no question: only that number answers it.
+	msgConfirmEdited = "%s will be written, %d of them with values that were changed in the review file.\nType %d, the number of changed rows, and Enter to write them all; anything else stops: "
 
 	msgDryRun         = "This was a dry run. No tags were changed."
 	msgNothingWritten = "No tags were changed."
@@ -42,7 +45,14 @@ const (
 	msgReviewWouldWrite = "Medium matches that a run without --" + flagDryRun + " would write out for review: %d, to %s"
 	headingLeftOut      = "LEFT OUT OF THE REVIEW FILE (their rows could not be read back)"
 	msgNoReviewRows     = "None of the medium matches can go in a review file, so none was made."
-	msgReviewFailed     = "the review file could not be written, so the run stops here and no tags were changed"
+	// msgReviewRefusedRows takes the rows of the review file that are for
+	// files under headingRefused.
+	msgReviewRefusedRows = "Rows in it for files listed above as not writable: %d. Such a row can be applied once the cause is fixed, as long as the file's content and modification time stay what they were (making a read-only file writable changes neither); a file that has changed needs a new review file."
+	// msgNoneUnderMusic takes the library's tracks and the music folder;
+	// msgMusicResolves, after it, where that folder really is.
+	msgNoneUnderMusic = "none of the %d tracks in the rekordbox XML is under the music folder %s, so there is nothing to work on; --music must name the folder the way rekordbox does"
+	msgMusicResolves  = " (that folder is reached through a link and is really %s; if rekordbox lists the tracks under that path, give it to --music)"
+	msgReviewFailed   = "the review file could not be written, so the run stops here and no tags were changed"
 	// msgReviewHowTo takes the file, DecisionAccept, colDecision and the flag.
 	msgReviewHowTo = "To apply medium matches: open %[1]s, put %[2]q in the %[3]s column of each row to use (a new_ value may be changed, or blanked to leave that field alone), save it as CSV, and run again with --%[4]s %[1]s"
 
@@ -54,10 +64,10 @@ const (
 	msgReviewCounts = "%d rows to write, of which %d edited and %d with a genre that was not on offer"
 	msgNoRows       = "No rows to write."
 	// msgHowToMark takes DecisionAccept and colDecision.
-	msgHowToMark     = "Put %q in the %s column of the rows to apply."
-	msgEditedNeedYes = "Rows with changed values are written only after a yes typed at this prompt; --" + flagYes + " does not answer it."
-	msgReviewUsed    = "This review file is now used up: its rows are for the files as they were before, and applying it again would refuse them as changed. It was left as it is; start the next round under another name."
-	msgFlagsUnused   = "--" + flagFolder + " and --" + flagLimit + " choose the tracks to look up; a review file is applied whole"
+	msgHowToMark       = "Put %q in the %s column of the rows to apply."
+	msgEditedNeedCount = "Rows with changed values are written only when their number is typed at this question; --" + flagYes + " does not answer it, and neither does y."
+	msgReviewUsed      = "This review file is now used up: its rows are for the files as they were before, and applying it again would refuse them as changed. It was left as it is; start the next round under another name."
+	msgFlagsUnused     = "--" + flagFolder + " and --" + flagLimit + " choose the tracks to look up; a review file is applied whole"
 
 	// markEdited marks a row whose values are not the ones the plan proposed,
 	// and markNotOffered, after it, one whose genre is none of the styles the
@@ -80,7 +90,9 @@ const (
 	statusWritten = "written"
 	// msgApplyInterrupted is said when the writing was stopped; msgNotReached
 	// follows it and takes the files that were not tried.
+	// msgApplyNotStarted is said instead when no file had been tried yet.
 	msgApplyInterrupted = "interrupted between files; the file in hand was finished"
+	msgApplyNotStarted  = "interrupted before the first file; nothing was written to"
 	msgNotReached       = "%d files were not reached and are as they were"
 	// applyProgressEvery is how many files pass between two progress lines
 	// when not every file gets one.
@@ -152,20 +164,58 @@ func worse(a, b int) int {
 	return exitOK
 }
 
-// confirm asks once. Anything other than an explicit yes means no, so a stray
-// newline or a closed stdin never lets a write go on.
-func confirm(in io.Reader, out io.Writer, question string) bool {
-	fmt.Fprint(out, "\n"+question+promptEnd)
+// fileCount is n files in words: "1 file", "3 files".
+func fileCount(n int) string {
+	if n == 1 {
+		return "1 file"
+	}
+	return fmt.Sprintf("%d files", n)
+}
+
+// ask puts question and reads one line of the answer, without its end and
+// the space around it. ok is false when no whole line came: a closed stdin,
+// or text that no Enter followed, is not an answer, since the input may have
+// ended in the middle of one. (dj rename and dj prune take an unfinished y
+// for a yes; here a file is rewritten, and the stricter reading costs only a
+// run that has to be started again.)
+//
+// When in is a terminal, what was typed before the question is thrown away
+// first (discardPending): a y and Enter typed during an hour of lookups must
+// not answer a question that had not been asked yet. Input from a pipe or a
+// file is left alone; it is all there before any question.
+func ask(in io.Reader, out io.Writer, question string) (answer string, ok bool) {
+	if f, isFile := in.(*os.File); isFile {
+		discardPending(f)
+	}
+	fmt.Fprint(out, "\n"+question)
 	line, err := bufio.NewReader(in).ReadString('\n')
-	if err != nil && line == "" {
+	if err != nil {
 		fmt.Fprintln(out)
+		return "", false
+	}
+	return strings.TrimSpace(line), true
+}
+
+// confirm asks a yes-or-no question once. Anything other than an explicit
+// yes means no, so a stray newline or a closed stdin never lets a write go on.
+func confirm(in io.Reader, out io.Writer, question string) bool {
+	answer, ok := ask(in, out, question+promptEnd)
+	if !ok {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
+	switch strings.ToLower(answer) {
 	case "y", "yes":
 		return true
 	}
 	return false
+}
+
+// confirmCount asks a question that only the number n answers, written as
+// plain digits. A y does not: whoever answers must have read the number, and
+// a y waiting on stdin, piped in or typed ahead, answers nothing.
+func confirmCount(in io.Reader, out io.Writer, question string, n int) bool {
+	answer, ok := ask(in, out, question)
+	return ok && answer == strconv.Itoa(n)
 }
 
 // holdInterrupts keeps Ctrl-C from killing the process until release is
@@ -205,14 +255,19 @@ func writeTags(ctx context.Context, cfg config, entries []Entry, musicDir string
 	})
 	fmt.Fprintf(stdout, "\n"+msgWritten+"\n", res.Written, total)
 	for _, f := range res.Failures {
-		fmt.Fprintf(stderr, "dj enrich: %s: %s\n", cell(shownPath(f.Path, musicDir)), cell(f.Reason))
+		fmt.Fprintf(stderr, errPrefix+"%s: %s\n", cell(shownPath(f.Path, musicDir)), cell(f.Reason))
 	}
 	if res.Written > 0 {
 		fmt.Fprintln(stdout, msgReload)
 	}
 	switch {
 	case err != nil:
-		fmt.Fprintf(stderr, "dj enrich: %s; "+msgNotReached+"\n", msgApplyInterrupted, total-res.Written-len(res.Failures))
+		tried := res.Written + len(res.Failures)
+		said := msgApplyInterrupted
+		if tried == 0 {
+			said = msgApplyNotStarted
+		}
+		fmt.Fprintf(stderr, errPrefix+"%s; "+msgNotReached+"\n", said, total-tried)
 		return res.Written, exitStopped
 	case len(res.Failures) > 0:
 		return res.Written, exitPartial
@@ -241,14 +296,16 @@ type reviewRow struct {
 //   - every other accepted row is shown, with what it will write, and a row
 //     whose values are not the ones proposed is marked (markEdited,
 //     markNotOffered) with the proposal beside the value;
-//   - then one question. --yes answers it only when no row is edited: edited
-//     rows are how a column that moved in the spreadsheet shows, and the
-//     table and this question are all that stands in its way.
+//   - then one question. With no edited row it is a yes-or-no one, which
+//     --yes answers. With edited rows it is answered only by their number,
+//     typed (confirmCount), whatever --yes says: edited rows are how a column
+//     that moved in the spreadsheet shows, and the table and this question
+//     are all that stands in its way.
 //
 // The review file is read and never written, moved or removed.
 func reviewRun(ctx context.Context, cfg config, stdout, stderr io.Writer, stdin io.Reader) int {
 	fail := func(err error) int {
-		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		fmt.Fprintf(stderr, errPrefix+"%v\n", err)
 		return exitStopped
 	}
 	coll, musicDir, err := library(cfg)
@@ -257,12 +314,13 @@ func reviewRun(ctx context.Context, cfg config, stdout, stderr io.Writer, stdin 
 	}
 	rev, err := ReadReview(cfg.reviewPath, cfg.fields)
 	if err != nil {
-		fmt.Fprintf(stderr, "dj enrich: --%s %s: %s\n", flagReview, cell(cfg.reviewPath), cell(err.Error()))
+		fmt.Fprintf(stderr, errPrefix+"--%s %s: %s\n", flagReview, cell(cfg.reviewPath), cell(err.Error()))
 		return exitStopped
 	}
 	if cfg.folder != "" || cfg.limit > 0 {
 		fmt.Fprintln(stderr, progressIndent+msgFlagsUnused)
 	}
+	noteNoneUnderMusic(stderr, coll, musicDir)
 	fmt.Fprintf(stdout, msgReviewRows+"\n", cell(cfg.reviewPath), rev.Rows,
 		len(rev.Accepted), len(rev.Problems), rev.Skipped, msgFields, cfg.fields)
 
@@ -360,14 +418,14 @@ func reviewRun(ctx context.Context, cfg config, stdout, stderr io.Writer, stdin 
 
 	switch {
 	case edited > 0:
-		// Asked whatever --yes says.
-		if !confirm(stdin, stdout, fmt.Sprintf(msgConfirmEdited, len(rows), edited)) {
+		// Asked whatever --yes says, and answered by the number alone.
+		if !confirmCount(stdin, stdout, fmt.Sprintf(msgConfirmEdited, fileCount(len(rows)), edited, edited), edited) {
 			fmt.Fprintln(stdout, msgNothingWritten)
-			fmt.Fprintln(stdout, msgEditedNeedYes)
+			fmt.Fprintln(stdout, msgEditedNeedCount)
 			return exitStopped
 		}
 	case !cfg.yes:
-		if !confirm(stdin, stdout, fmt.Sprintf(msgConfirm, len(rows))) {
+		if !confirm(stdin, stdout, fmt.Sprintf(msgConfirm, fileCount(len(rows)))) {
 			fmt.Fprintln(stdout, msgNothingWritten)
 			return exitStopped
 		}
@@ -426,7 +484,9 @@ func reviewTable(w io.Writer, rows []reviewRow) error {
 		return s
 	}
 	for _, r := range rows {
-		line := []string{fmt.Sprint(r.Row), truncate(cell(r.shown), maxTrackWidth)}
+		// The name is never cut: two files whose names start alike must not
+		// look like one, least of all here.
+		line := []string{fmt.Sprint(r.Row), cell(r.shown)}
 		if shown.Genre {
 			line = append(line, field(r.current.Genre, r.File.Genre, r.New.Genre, r.Proposed.Genre))
 		}

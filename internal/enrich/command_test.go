@@ -27,6 +27,8 @@ type collection struct {
 const (
 	strongArtist = "Strong Artist"
 	mediumArtist = "Medium Artist"
+	strongTitle  = "Strong Track"
+	mediumTitle  = "Medium Track"
 )
 
 func trackXML(id, path, genre, label string, year int) string {
@@ -49,8 +51,8 @@ func newCollection(t *testing.T) (collection, *fakeSource) {
 		medium:   filepath.Join(music, "medium.mp3"),
 		complete: filepath.Join(music, "complete.mp3"),
 	}
-	writeMP3(t, c.strong, strongArtist, "Strong Track", Fields{Genre: GenericGenres[0]})
-	writeMP3(t, c.medium, mediumArtist, "Medium Track", Fields{})
+	writeMP3(t, c.strong, strongArtist, strongTitle, Fields{Genre: GenericGenres[0]})
+	writeMP3(t, c.medium, mediumArtist, mediumTitle, Fields{})
 	writeMP3(t, c.complete, "Done Artist", "Done Track", Fields{Genre: "Techno", Label: "L", Year: "2000"})
 
 	doc := `<DJ_PLAYLISTS><COLLECTION Entries="3">` +
@@ -62,8 +64,8 @@ func newCollection(t *testing.T) (collection, *fakeSource) {
 		t.Fatal(err)
 	}
 	src := &fakeSource{results: map[Query][]Candidate{
-		{Artist: strongArtist, Title: "Strong Track"}: {{Artist: strongArtist, Styles: []string{"Deep House"}, Label: "Strong Label", Year: 2015}},
-		{Artist: mediumArtist, Title: "Medium Track"}: {{Artist: mediumArtist + " Tribute", Styles: []string{"Techno"}, Year: 2001}},
+		{Artist: strongArtist, Title: strongTitle}: {{Artist: strongArtist, Styles: []string{"Deep House"}, Label: "Strong Label", Year: 2015}},
+		{Artist: mediumArtist, Title: mediumTitle}: {{Artist: mediumArtist + " Tribute", Styles: []string{"Techno"}, Year: 2001}},
 	}}
 	return c, src
 }
@@ -152,7 +154,7 @@ func TestAnInterruptedRunShowsWhatItHasAndSaysSo(t *testing.T) {
 			cancel()
 		}
 	}
-	src.failing = map[Query]error{{Artist: mediumArtist, Title: "Medium Track"}: context.Canceled}
+	src.failing = map[Query]error{{Artist: mediumArtist, Title: mediumTitle}: context.Canceled}
 	var o, e bytes.Buffer
 	code := execute(ctx, cfg, src, &o, &e, strings.NewReader(""))
 	if code != exitStopped {
@@ -170,7 +172,7 @@ func TestACacheWriteFailureStopsTheRun(t *testing.T) {
 	c, src := newCollection(t)
 	cfg := c.config()
 	cfg.dryRun = true
-	src.failing = map[Query]error{{Artist: mediumArtist, Title: "Medium Track"}: fmt.Errorf("%w: disk full", ErrCacheWrite)}
+	src.failing = map[Query]error{{Artist: mediumArtist, Title: mediumTitle}: fmt.Errorf("%w: disk full", ErrCacheWrite)}
 	code, out, errOut := run(t, cfg, src, "")
 	if code != exitStopped {
 		t.Errorf("exit %d, want %d", code, exitStopped)
@@ -653,7 +655,7 @@ func TestASwitchOffIsReportedWhenItHappensAndAgainAfterTheSummary(t *testing.T) 
 // Discogs knows one track, MusicBrainz the other.
 func TestDryRunFallsBackToMusicBrainz(t *testing.T) {
 	c, _ := newCollection(t)
-	const mbTitle = "Medium Track"
+	const mbTitle = mediumTitle
 	discogsCalls, mbCalls := 0, 0
 	discogs, _ := newTestDiscogs(t, func(w http.ResponseWriter, r *http.Request) {
 		discogsCalls++
@@ -964,8 +966,8 @@ func TestProgressIsOneLineForEachTrackLookedUp(t *testing.T) {
 		t.Fatalf("%d progress lines, want one for each of the 2 tracks looked up:\n%s", len(lines), errOut)
 	}
 	for i, want := range [][]string{
-		{progressIndent + "1/3", strongArtist + trackSeparator + "Strong Track", BandStrong.String(), SourceDiscogs},
-		{progressIndent + "3/3", mediumArtist + trackSeparator + "Medium Track", BandMedium.String(), SourceDiscogs},
+		{progressIndent + "1/3", strongArtist + trackSeparator + strongTitle, BandStrong.String(), SourceDiscogs},
+		{progressIndent + "3/3", mediumArtist + trackSeparator + mediumTitle, BandMedium.String(), SourceDiscogs},
 	} {
 		at := 0
 		for _, part := range want {
@@ -1128,7 +1130,7 @@ func TestThePaceNoteComesBeforeTheFirstLookup(t *testing.T) {
 func TestTheSummaryNamesTracksFromTheMusicFolderDown(t *testing.T) {
 	c, src := newCollection(t)
 	src.results = nil // the strong track finds nothing
-	src.failing = map[Query]error{{Artist: mediumArtist, Title: "Medium Track"}: errors.New("network down")}
+	src.failing = map[Query]error{{Artist: mediumArtist, Title: mediumTitle}: errors.New("network down")}
 	cfg := c.config()
 	cfg.dryRun = true
 	code, out, errOut := run(t, cfg, src, "")

@@ -77,16 +77,27 @@ func libraryTracks(c *rekordbox.Collection, musicDir string, host rekordbox.Host
 	return out
 }
 
-// relativeTo is path from dir down, or "" when path is not inside dir.
+// relativeTo is path from dir down, or "" when path is not inside dir. The
+// two are compared the way within compares them, folded name by name, so a
+// folder spelled in another case or another Unicode form is still the folder;
+// what is returned is the rest of path as path spells it.
 func relativeTo(path, dir string) string {
 	if dir == "" {
 		return ""
 	}
-	rel, err := filepath.Rel(dir, path)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	sep := string(filepath.Separator)
+	p, d := filepath.Clean(path), filepath.Clean(dir)
+	names := strings.Split(p, sep)
+	under := strings.Split(strings.TrimSuffix(d, sep), sep) // the root ends in a separator
+	if len(names) <= len(under) {
 		return ""
 	}
-	return rel
+	for i, name := range under {
+		if fold(names[i]) != fold(name) {
+			return ""
+		}
+	}
+	return strings.Join(names[len(under):], sep)
 }
 
 // within reports whether path is dir or sits inside it. Both are folded the

@@ -22,6 +22,9 @@ const (
 	exitPartial = 2 // some lookups or writes failed, a file was refused, or a review row could not be used
 )
 
+// errPrefix starts every line on stderr that says something went wrong.
+const errPrefix = "dj enrich: "
+
 // saveEvery is how many new lookups pass between cache saves, so an
 // interrupted run loses at most this many.
 const saveEvery = 25
@@ -91,9 +94,13 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 		fs.Usage()
 		return cfg, exitStopped, false
 	}
+	if cfg.limit < 0 {
+		fmt.Fprintf(stderr, errPrefix+"--%s: %d is less than 0; 0 means every track\n", flagLimit, cfg.limit)
+		return cfg, exitStopped, false
+	}
 	var err error
 	if cfg.fields, err = parseFields(*fields); err != nil {
-		fmt.Fprintf(stderr, "dj enrich: --%s: %v\n", flagFields, err)
+		fmt.Fprintf(stderr, errPrefix+"--%s: %v\n", flagFields, err)
 		return cfg, exitStopped, false
 	}
 	return cfg, exitOK, true
@@ -113,37 +120,44 @@ func Run(args []string, stdout, stderr io.Writer, stdin io.Reader) int {
 	// token is read, no cache opened and no source made.
 	reviewing, err := reviewExists(cfg.reviewPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "dj enrich: --%s: %v\n", flagReview, err)
+		fmt.Fprintf(stderr, errPrefix+"--%s: %v\n", flagReview, err)
 		return exitStopped
 	}
 	if reviewing {
 		return reviewRun(ctx, cfg, stdout, stderr, stdin)
 	}
 
-	token := os.Getenv(TokenEnv)
+	token := tokenFromEnv()
 	if token == "" {
-		fmt.Fprintf(stderr, "dj enrich: %s is not set; create a token at discogs.com/settings/developers\n", TokenEnv)
+		fmt.Fprintf(stderr, errPrefix+"%s is not set; create a token at discogs.com/settings/developers\n", TokenEnv)
 		return exitStopped
 	}
 	cache, err := LoadCache(cachePath(cfg.cache, cfg.xmlPath))
 	if err != nil {
-		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		fmt.Fprintf(stderr, errPrefix+"%v\n", err)
 		return exitStopped
 	}
 	// Found out now, not at the first periodic save, saveEvery lookups in.
 	if err := cache.CheckWritable(); err != nil {
-		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		fmt.Fprintf(stderr, errPrefix+"%v\n", err)
 		return exitStopped
 	}
 	src := realSources(token, cache, cfg.musicBrainz)
 	code = lookupRun(ctx, cfg, src, stdout, stderr, stdin)
 	if err := cache.Save(); err != nil {
-		fmt.Fprintf(stderr, "dj enrich: saving the cache: %v\n", err)
+		fmt.Fprintf(stderr, errPrefix+"saving the cache: %v\n", err)
 		if code == exitOK {
 			code = exitPartial
 		}
 	}
 	return code
+}
+
+// tokenFromEnv is the Discogs token as the environment has it, without the
+// white space or line break a paste may have left around it; "" when there is
+// none. It is read here and nowhere else, and never printed.
+func tokenFromEnv() string {
+	return strings.TrimSpace(os.Getenv(TokenEnv))
 }
 
 // realSources is what Run looks tracks up with: the real Discogs alone, or,
@@ -308,7 +322,7 @@ type switcher interface {
 // reportSwitchOff says on one line that a source is not asked any more, and
 // why.
 func reportSwitchOff(stderr io.Writer, off SwitchOff) {
-	fmt.Fprintf(stderr, "dj enrich: %s %s: %s; %s\n", cell(off.Source), msgSwitchedOff, cell(off.Reason), msgRetriedNextRun)
+	fmt.Fprintf(stderr, errPrefix+"%s %s: %s; %s\n", cell(off.Source), msgSwitchedOff, cell(off.Reason), msgRetriedNextRun)
 }
 
 // interruptContext returns a context that is cancelled by the first Ctrl-C.
@@ -338,7 +352,7 @@ func cachePath(flagValue, xmlPath string) string {
 func execute(ctx context.Context, cfg config, src Source, stdout, stderr io.Writer, stdin io.Reader) int {
 	reviewing, err := reviewExists(cfg.reviewPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "dj enrich: --%s: %v\n", flagReview, err)
+		fmt.Fprintf(stderr, errPrefix+"--%s: %v\n", flagReview, err)
 		return exitStopped
 	}
 	if reviewing {
@@ -370,7 +384,7 @@ func library(cfg config) (coll *rekordbox.Collection, musicDir string, err error
 // that has been filled in gets one written (reviewRun).
 func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Writer, stdin io.Reader) int {
 	fail := func(err error) int {
-		fmt.Fprintf(stderr, "dj enrich: %v\n", err)
+		fmt.Fprintf(stderr, errPrefix+"%v\n", err)
 		return exitStopped
 	}
 	coll, musicDir, err := library(cfg)
@@ -384,6 +398,7 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 		}
 	}
 
+	noteNoneUnderMusic(stderr, coll, musicDir)
 	tracks := Select(coll, musicDir, rekordbox.CurrentHost(), folder, cfg.fields)
 	if cfg.limit > 0 && len(tracks) > cfg.limit {
 		tracks = tracks[:cfg.limit]
@@ -413,13 +428,13 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 		}
 		switch {
 		case errors.Is(err, context.Canceled):
-			fmt.Fprintf(stderr, "dj enrich: %s\n", msgInterrupted)
+			fmt.Fprintf(stderr, errPrefix+"%s\n", msgInterrupted)
 		case errors.Is(err, ErrThrottled):
-			fmt.Fprintf(stderr, "dj enrich: stopped: %v; %s\n", err, msgThrottled)
+			fmt.Fprintf(stderr, errPrefix+"stopped: %v; %s\n", err, msgThrottled)
 		case errors.Is(err, ErrTooManyFailures):
-			fmt.Fprintf(stderr, "dj enrich: stopped: %v; the lookups so far are cached, re-run to retry the failures\n", err)
+			fmt.Fprintf(stderr, errPrefix+"stopped: %v; the lookups so far are cached, re-run to retry the failures\n", err)
 		case errors.Is(err, ErrCacheWrite):
-			fmt.Fprintf(stderr, "dj enrich: stopped: %v; further lookups could not be saved\n", err)
+			fmt.Fprintf(stderr, errPrefix+"stopped: %v; further lookups could not be saved\n", err)
 		default:
 			return fail(err)
 		}
@@ -472,11 +487,14 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 	case cfg.dryRun:
 		rows, left := reviewRows(plan, musicDir)
 		fmt.Fprintf(stdout, "\n"+msgReviewWouldWrite+"\n", len(rows), cell(cfg.reviewPath))
-		list(stdout, headingLeftOut, left)
+		reviewNotes(stdout, plan, refused, left, len(rows))
+		if len(left) > 0 {
+			code = exitPartial
+		}
 	default:
 		n, left, err := WriteReview(cfg.reviewPath, plan, musicDir)
 		if err != nil && !errors.Is(err, ErrReviewTempLeft) {
-			fmt.Fprintf(stderr, "dj enrich: %s: %s\n", msgReviewFailed, cell(err.Error()))
+			fmt.Fprintf(stderr, errPrefix+"%s: %s\n", msgReviewFailed, cell(err.Error()))
 			return exitStopped
 		}
 		if n > 0 {
@@ -484,9 +502,15 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 		} else {
 			fmt.Fprintf(stdout, "\n%s\n", msgNoReviewRows)
 		}
-		list(stdout, headingLeftOut, left)
+		reviewNotes(stdout, plan, refused, left, n)
 		if err != nil {
-			fmt.Fprintf(stderr, "dj enrich: %s\n", cell(err.Error()))
+			// The review file is whole and in place; a file is left beside it.
+			fmt.Fprintf(stderr, errPrefix+"%s\n", cell(err.Error()))
+		}
+		// A medium match that is not in the review file, and a file left
+		// behind, are both things that did not go through.
+		if err != nil || len(left) > 0 {
+			code = exitPartial
 		}
 		reviewWritten = n > 0
 	}
@@ -506,7 +530,7 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 		howTo()
 		return code
 	}
-	if !cfg.yes && !confirm(stdin, stdout, fmt.Sprintf(msgConfirm, len(toWrite))) {
+	if !cfg.yes && !confirm(stdin, stdout, fmt.Sprintf(msgConfirm, fileCount(len(toWrite)))) {
 		fmt.Fprintln(stdout, msgNothingWritten)
 		howTo()
 		return exitStopped
@@ -514,4 +538,47 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 	_, wrote := writeTags(ctx, cfg, toWrite, musicDir, stdout, stderr)
 	howTo()
 	return worse(code, wrote)
+}
+
+// reviewNotes follows the line that says how many rows went, or would go, to
+// the review file: the medium matches left out of it, with the reason, and,
+// when rows were written, how many of them are for files the write step
+// refuses as things are.
+func reviewNotes(stdout io.Writer, plan *Plan, refused map[string]bool, left []Skip, written int) {
+	list(stdout, headingLeftOut, left)
+	if written == 0 {
+		return
+	}
+	leftOut := map[string]bool{}
+	for _, l := range left {
+		leftOut[l.Path] = true
+	}
+	n := 0
+	for _, e := range plan.Entries {
+		if e.Band == BandMedium && refused[e.Path] && !leftOut[e.Path] {
+			n++
+		}
+	}
+	if n > 0 {
+		fmt.Fprintf(stdout, msgReviewRefusedRows+"\n", n)
+	}
+}
+
+// noteNoneUnderMusic says so, on stderr, when the library has tracks and not
+// one of them is under the music folder: the usual cause is a --music that
+// reaches the folder another way than rekordbox does, through a symbolic link
+// say. Locations are compared with --music as text, and are not resolved: a
+// link followed on one side only would make the two sides differ where they
+// agree today, and a link followed on both would make the path that is read
+// and written another than the one the library names. So the run says what
+// it sees and where the folder really is, and leaves the choice to the owner.
+func noteNoneUnderMusic(stderr io.Writer, coll *rekordbox.Collection, musicDir string) {
+	if len(coll.Tracks) == 0 || len(libraryTracks(coll, musicDir, rekordbox.CurrentHost())) > 0 {
+		return
+	}
+	hint := ""
+	if resolved, err := filepath.EvalSymlinks(musicDir); err == nil && resolved != musicDir {
+		hint = fmt.Sprintf(msgMusicResolves, cell(resolved))
+	}
+	fmt.Fprintf(stderr, errPrefix+msgNoneUnderMusic+"%s\n", len(coll.Tracks), cell(musicDir), hint)
 }

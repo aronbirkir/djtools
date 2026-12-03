@@ -179,12 +179,26 @@ func change(old, file, new string) (s string, fromLibrary bool) {
 	return shown + " " + arrow + " " + cell(new), fromLibrary
 }
 
-// cell makes a value safe to print on one line: tabs, line breaks and every
+// cellReplacement stands in a printed value for a character that would not
+// be seen or would change how the text around it is shown (see cell).
+const cellReplacement = '\uFFFD'
+
+// cell makes a value safe to print on one line. Tabs, line breaks and every
 // other control character (an escape sequence in a tag, say) become spaces.
+// The characters Unicode has for formatting (category Cf: the marks and
+// overrides that change the direction text is shown in, zero-width spaces and
+// joiners, the byte-order mark, the soft hyphen) and its line and paragraph
+// separators (Zl, Zp) become cellReplacement, which can be seen: a name that
+// reads one way and is another must not pass for it, and a character must not
+// vanish without a trace. Only what is printed is changed, never a value that
+// is written or compared.
 func cell(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		switch {
+		case unicode.IsControl(r):
 			return ' '
+		case unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
+			return cellReplacement
 		}
 		return r
 	}, s)
@@ -199,12 +213,15 @@ func truncate(s string, width int) string {
 	return string(r[:width-1]) + ellipsis
 }
 
+// listIndent starts each line of a list under its heading.
+const listIndent = "  "
+
 func list(w io.Writer, heading string, skips []Skip) {
 	if len(skips) == 0 {
 		return
 	}
 	fmt.Fprintln(w, "\n"+heading)
 	for _, s := range skips {
-		fmt.Fprintf(w, "  %s: %s\n", cell(s.Name), cell(s.Reason))
+		fmt.Fprintf(w, "%s%s: %s\n", listIndent, cell(s.Name), cell(s.Reason))
 	}
 }
