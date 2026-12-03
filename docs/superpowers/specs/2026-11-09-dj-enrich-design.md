@@ -49,7 +49,7 @@ are to be confirmed against those files when writing the plan.)
 | `match` | Scores a candidate: strong / medium / weak | — |
 | `cache` | Local file keyed by source and normalized artist+title, holding the parsed candidates under a format version stamp; a file with another version is discarded | — |
 | `plan`, `review` | Old-vs-new table; review CSV read/write | `match`, `cache` |
-| `apply` | Writes ID3 tags with `bogem/id3v2` | `plan` |
+| `apply` | Writes ID3 tags: reads with `bogem/id3v2`, and writes the tag's bytes itself, every other frame copied as it was | `plan` |
 | `command` | Flags and orchestration | all |
 
 ## Data flow
@@ -98,8 +98,9 @@ are to be confirmed against those files when writing the plan.)
 6. **Apply a review.** When the `--review` file exists the run looks nothing up (no
    token, no cache): it reads the rows marked `accept`, holds each to the music
    folder, to the library as it is now and to the write rules, shows what it will
-   write with every edited row marked, and writes after a confirmation. `--yes` does
-   not skip that confirmation when a row's values were changed in the file. The file
+   write with every edited row marked, and writes after a confirmation. When a
+   row's values were changed in the file, that confirmation is the number of such
+   rows, typed; `--yes` does not skip it and `y` does not answer it. The file
    is not changed or removed, and is used up once applied.
 
 ## Write rules
@@ -130,7 +131,10 @@ config file, and not read at all when a review file is applied.
 - `--review <csv>` (no default name): when the file does not exist, the medium matches
   are written to it and it is never written over; when it exists, it is applied and
   nothing is looked up (Data flow, step 6). `--folder` and `--limit` then do nothing.
-- `--yes`: skips the confirmation, except for a review file with edited rows.
+- `--yes`: skips the yes-or-no confirmation. A review file with edited rows is
+  confirmed another way, which `--yes` does not skip: the number of edited rows must
+  be typed.
+- `--limit` below 0 is a usage error.
 
 - `--musicbrainz`: also ask MusicBrainz when Discogs has no usable match. Off by
   default: in the first real run (2026-11-30) its recording search returned no genres
@@ -160,16 +164,33 @@ config file, and not read at all when a review file is applied.
   (unknown decision, changed plan columns, outside the music folder, not in the
   library, against the write rules as the library is now) is listed with its row
   number and not applied; the other rows go on.
-- Declined or unanswered confirmation: nothing is written.
+- Declined or unanswered confirmation: nothing is written. An answer counts only
+  when Enter ends it. At a terminal (macOS, Linux), what was typed before the
+  question is discarded first.
+- A medium match that cannot go in the review file, and a file left beside the
+  review file, are listed and make the exit code `2`.
+- The library has tracks and none is under `--music` (a folder reached through a
+  link, say): said on stderr, with the folder's real path. Paths are compared as
+  text and links are not followed.
+- Everything printed that comes from a tag, a source, a file name or the review file
+  has its control characters replaced by spaces and its invisible and
+  direction-changing characters (Unicode Cf, Zl, Zp) by U+FFFD.
 - Ctrl-C during the lookups stops them and saves the cache; during the writing it
   stops before the next file, and the file in hand is finished. A second Ctrl-C does
   not kill the process while files are written.
-- HTTP 429 / rate limit: honour `Retry-After`, retry a few times, then mark the track
-  "lookup failed" and continue. Discogs is limited to 60 requests per minute (about an
-  hour for the full set; cached afterwards).
+- HTTP 429 / rate limit: honour `Retry-After` and retry a few times. If Discogs is
+  still throttling after that, the track is listed as "lookup failed" and the run
+  stops there (exit `1`), with what it found shown and the lookups so far cached: more
+  requests would only be refused. Five lookups failing in a row, for any reason, stop
+  the run the same way. A MusicBrainz that stays throttled is switched off for the
+  rest of the run instead, and the run goes on. Discogs is limited to 60 requests per
+  minute (about an hour for the full set; cached afterwards).
 - Network/API errors are never cached; successes and "no match" are. A rerun retries
   only failures.
-- Cache is saved as results arrive, so an interrupted run loses no completed lookups.
+- The cache is saved every 25 new lookups and when the run ends, a run stopped by
+  Ctrl-C included, so that run loses no completed lookup. A run that is killed (a
+  second Ctrl-C during the lookups, or any other kill) loses the lookups since the
+  last save, 25 at most.
 - Tag write failures are reported per file and are not fatal to the batch.
 - If a file's tags changed since the plan was built, skip it and report it.
 - A file or tag whose layout is not certain is refused, listed with the reason before
@@ -177,7 +198,7 @@ config file, and not read at all when a review file is applied.
 - Exit codes: `0` success; `1` stopped (declined, interrupted, usage error, missing
   token, unreadable XML or review file); `2` partial failure (a lookup or a write
   failed, a strong match's file was refused, or a marked review row could not be
-  used). When both apply, `1` wins.
+  used, a medium match could not go in the review file). When both apply, `1` wins.
 
 ## Testing
 
