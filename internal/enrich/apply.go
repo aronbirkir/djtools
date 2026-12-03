@@ -34,6 +34,12 @@ const (
 	ReasonNotRegular = "not a regular file"
 	// ReasonReadOnly: the file's owner may not write to it.
 	ReasonReadOnly = "the file is read-only"
+	// ReasonLocked: the file has the immutable flag (locked in the Finder), so
+	// it cannot be replaced. Only where the platform has such a flag (locked).
+	ReasonLocked = "the file is locked"
+	// ReasonNameTooLong: the file's name leaves no room for the name of the
+	// new file that is written beside it (tempNameExtra more bytes).
+	ReasonNameTooLong = "the file's name is too long to write a new file beside it"
 	// ReasonNotAudio: the file has no ID3v2 tag at its start and does not start
 	// with an MP3 frame either: not an MP3, empty, or with something before its tag.
 	ReasonNotAudio = "the file starts with neither an ID3 tag nor MPEG audio"
@@ -55,8 +61,9 @@ const (
 	// with the frame sizes read as ID3v2.3 writes them and as ID3v2.4 does.
 	ReasonAmbiguousSizes = "the ID3 tag's frame sizes can be read in two ways"
 	// ReasonFrameFlags: a frame that is read or replaced is compressed,
-	// encrypted or otherwise not plain text. Detail: the frame.
-	ReasonFrameFlags = "a frame to read is not stored plainly"
+	// encrypted or otherwise not plain text, or a frame that would be replaced
+	// has status flags (read-only among them). Detail: the frame and the flags.
+	ReasonFrameFlags = "a frame to read or replace has flags set"
 	// ReasonTooLarge: with the new frames the tag would pass the size an ID3
 	// tag can declare.
 	ReasonTooLarge = "the ID3 tag would be larger than a tag can be"
@@ -76,29 +83,56 @@ const msgLeftBehind = "and a file was left behind"
 // The ID3v2 tag header: "ID3", version, revision, flags, and the size of what
 // follows as four synchsafe (seven-bit) bytes.
 const (
-	id3Marker       = "ID3"
-	tagHeaderLen    = 10
-	frameHeaderLen  = 10
-	frameIDLen      = 4
-	frameSizeLen    = 4
-	versionOffset   = 3
-	revisionOffset  = 4
-	flagsOffset     = 5
-	sizeOffset      = 6
-	maxSynchsafe    = 1<<28 - 1
-	newTagVersion   = 4 // for a file that has no tag
-	synchsafeBit    = 0x80
-	synchsafeBits   = 7
-	textLatin1      = 0 // a text frame's first byte: ISO-8859-1
-	textUTF16       = 1 // UTF-16 with a byte-order mark
-	textUTF8        = 3 // UTF-8, ID3v2.4 only
-	lastLatin1      = 0xff
-	yearDigits      = 4
-	byteOrderMark   = '\ufeff'
-	ownerWrite      = 0o200
-	compareBuffer   = 128 * 1024
-	tempFilePattern = ".*.dj-enrich.tmp" // after the file's own name
+	id3Marker      = "ID3"
+	tagHeaderLen   = 10
+	frameHeaderLen = 10
+	frameIDLen     = 4
+	frameSizeLen   = 4
+	versionOffset  = 3
+	revisionOffset = 4
+	flagsOffset    = 5
+	sizeOffset     = 6
+	maxSynchsafe   = 1<<28 - 1
+	newTagVersion  = 4 // for a file that has no tag
+	synchsafeBit   = 0x80
+	synchsafeBits  = 7
+	textLatin1     = 0 // a text frame's first byte: ISO-8859-1
+	textUTF16      = 1 // UTF-16 with a byte-order mark
+	textUTF8       = 3 // UTF-8, ID3v2.4 only
+	lastLatin1     = 0xff
+	yearDigits     = 4
+	byteOrderMark  = '\ufeff'
+	ownerWrite     = 0o200
+	compareBuffer  = 128 * 1024
+
+	// maxNewFrameBody is the most bytes the body of a frame written here may
+	// have: the largest size that is the same four bytes as ID3v2.3 writes a
+	// size and as ID3v2.4 does, so that no reader takes a new frame for
+	// another length, whichever way it reads sizes.
+	maxNewFrameBody = synchsafeBit - 1
+
+	// The new file's name is the old file's and then "." with a number of up
+	// to tempRandomDigits digits (os.CreateTemp's) and tempFileSuffix.
+	tempFileSuffix   = ".dj-enrich.tmp"
+	tempFilePattern  = ".*" + tempFileSuffix
+	tempRandomDigits = 10
+	tempNameExtra    = 1 + tempRandomDigits + len(tempFileSuffix)
+	// maxFileName is the longest name a folder takes, in bytes, on the file
+	// systems a music library sits on (APFS, ext4; 255 UTF-16 units on
+	// HFS+, exFAT and NTFS, which is no fewer bytes).
+	maxFileName = 255
 )
+
+// The two genres ID3v2.4 defines as keywords, which a reader shows as
+// "Remix" and "Cover": "You may also use any of the following keywords:
+// RX Remix, CR Cover" (ID3v2.4.0 frames, TCON). In capitals, as given there.
+const (
+	genreKeywordRemix = "RX"
+	genreKeywordCover = "CR"
+)
+
+// replaceableFrames are the frames a write may take out of a tag.
+var replaceableFrames = []string{frameGenre, FrameLabel, frameYear, frameRecordingTime}
 
 // Flags of the tag header. ID3v2.3 defines the first three, ID3v2.4 the
 // footer too; every other bit is undefined.
@@ -111,7 +145,8 @@ const (
 
 // A frame header's two flag bytes. The first holds status flags (what to do
 // with the frame when the tag or the file is altered, read-only), which say
-// nothing about how the body is stored. The second holds the format flags:
+// nothing about how the body is stored; they matter only on a frame that
+// would be taken out, since they would go with it. The second holds the format flags:
 // in ID3v2.3 compression (0x80), encryption (0x40) and grouping (0x20); in
 // ID3v2.4 grouping (0x40), compression (0x08), encryption (0x04),
 // unsynchronisation (0x02) and a data length indicator (0x01). Every other
@@ -240,7 +275,9 @@ func overlay(old, add Fields) Fields {
 // exactly yearDigits ASCII digits and not all zeros, which is what both year
 // frames hold and what reads back as a year. A genre must not start with "("
 // or be all digits: readers take "(17)" and "17" for a place in the ID3v1
-// genre list and show another genre.
+// genre list and show another genre; nor be one of the two keywords
+// (genreKeywordRemix, genreKeywordCover). And no value may make a frame body
+// of more than maxNewFrameBody bytes in either version's encoding.
 func checkValues(add Fields) error {
 	for _, f := range []struct{ name, value string }{
 		{fieldGenre, add.Genre}, {fieldLabel, add.Label}, {fieldYear, add.Year},
@@ -251,6 +288,9 @@ func checkValues(add Fields) error {
 		if why := uncleanText(f.value); why != "" {
 			return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q %s", f.name, f.value, why))
 		}
+		if n := max(len(textBody(f.value, 3)), len(textBody(f.value, 4))); n > maxNewFrameBody {
+			return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q is too long: %d bytes in a frame, where %d are the most", f.name, f.value, n, maxNewFrameBody))
+		}
 	}
 	if y := add.Year; y != "" && (len(y) != yearDigits || !allDigits(y) || strings.Trim(y, "0") == "") {
 		return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q is not a year of %d digits", fieldYear, y, yearDigits))
@@ -258,14 +298,20 @@ func checkValues(add Fields) error {
 	if g := add.Genre; g != "" && (strings.HasPrefix(g, "(") || allDigits(g)) {
 		return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q would be read as a number of the ID3v1 genre list", fieldGenre, g))
 	}
+	if g := add.Genre; g == genreKeywordRemix || g == genreKeywordCover {
+		return refusal(ReasonInvalidValue, fmt.Sprintf("%s %q would be read as a keyword, not as a genre", fieldGenre, g))
+	}
 	return nil
 }
 
 // uncleanText says what is wrong with s as a value to write, or "" when
 // nothing is: it must be valid UTF-8, hold no control character (C0, DEL, C1;
-// a NUL would split it into two values), no byte-order mark and no
-// replacement character (the trace of a decoding that went wrong), and have
-// no white space at either end, which leaves out a value of white space only.
+// a NUL would split it into two values), no byte-order mark, no replacement
+// character (the trace of a decoding that went wrong) and no other character
+// that cannot be seen (format characters such as the zero-width space and
+// joiner and the direction marks, and the line and paragraph separators: two
+// values that look the same would differ), and have no white space at either
+// end, which leaves out a value of white space only.
 func uncleanText(s string) string {
 	if !utf8.ValidString(s) {
 		return "is not valid UTF-8"
@@ -278,6 +324,8 @@ func uncleanText(s string) string {
 			return "holds a byte-order mark"
 		case r == utf8.RuneError:
 			return "holds a replacement character"
+		case unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp):
+			return "holds a character that cannot be seen"
 		}
 	}
 	if strings.TrimSpace(s) != s {
@@ -305,8 +353,11 @@ type inspected struct {
 }
 
 // inspect opens the file at path and makes every check that does not depend
-// on an entry: the file is a regular one its owner may write, and its tag, if
-// it has one, is laid out in a way that is certain (checkedTag, checkedFrames).
+// on an entry: the file is a regular one its owner may write, it is not
+// locked and its name leaves room for the new file's, and its tag, if it has
+// one, is laid out in a way that is certain (checkedTag, checkedFrames). The
+// lock and the name would stop the write anyway, without harm; they are
+// checked here so that WriteRefusal can say so beforehand.
 // It writes nothing. On an error, a refusal, nothing is left open.
 func inspect(path string) (*inspected, error) {
 	info, err := os.Lstat(path)
@@ -321,6 +372,12 @@ func inspect(path string) (*inspected, error) {
 	// file is marked "leave alone".
 	if info.Mode().Perm()&ownerWrite == 0 {
 		return nil, refusal(ReasonReadOnly)
+	}
+	if locked(info) {
+		return nil, refusal(ReasonLocked)
+	}
+	if len(filepath.Base(path))+tempNameExtra > maxFileName {
+		return nil, refusal(ReasonNameTooLong)
 	}
 	src, err := os.Open(path)
 	if err != nil {
@@ -459,12 +516,12 @@ func putSynchsafe(n int) []byte {
 	return []byte{byte(n >> 21 & 0x7f), byte(n >> 14 & 0x7f), byte(n >> 7 & 0x7f), byte(n & 0x7f)}
 }
 
-// span is one frame's place in a tag's body, header included, and the second
-// of its two flag bytes (see frameFormatOffset).
+// span is one frame's place in a tag's body, header included, and its two
+// flag bytes (see frameStatusOffset).
 type span struct {
-	id         string
-	start, end int
-	format     byte
+	id             string
+	start, end     int
+	status, format byte
 }
 
 // checkedFrames finds the frames of a tag and refuses the tag unless they are
@@ -472,30 +529,24 @@ type span struct {
 //
 //   - they account for the whole tag (frameSpans), or ReasonMalformed;
 //   - read with the frame sizes in the other version's form, they are not
-//     another set of frames to read or replace, or ReasonAmbiguousSizes. Old
-//     iTunes versions wrote plain sizes into ID3v2.4 tags, and other writers
-//     synchsafe sizes into ID3v2.3 tags. Such a tag nearly always fails the
-//     first check, since a size read wrongly ends a frame in the middle of
-//     the next. But the bytes there may happen to read as a frame, and then a
-//     "frame" to replace could be bytes inside a frame to keep, or a frame to
-//     replace could go unseen inside another. So the tag is walked both ways,
-//     and when both walks work out they must find the same readFrames frames
-//     in the same places. Where they differ over other frames only, it does
-//     not matter which is right: those bytes are copied as they are, however
-//     they divide into frames. That is common and harmless: a last frame of
-//     128 bytes or more, read in the other form, is larger and ends in the
-//     padding;
+//     other frames to read or replace (twoReadings), or ReasonAmbiguousSizes;
 //   - a tag that declares a size holds at least one, or ReasonNoFrames;
 //   - none of the frames that are read and replaced (readFrames) has a format
 //     flag, or ReasonFrameFlags: such a frame is compressed, encrypted or
 //     carries extra bytes before its text, so planning did not read what it
-//     holds. Other frames may have any flags: they are copied, not read.
+//     holds. Other frames may have any flags: they are copied, not read;
+//   - none of the frames a write may take out (replaceableFrames) has a
+//     status flag, or ReasonFrameFlags: the flags would go with the frame,
+//     and one of them says the frame is read-only. This is asked of all four
+//     whatever an entry would write, so that WriteRefusal can say it.
 func checkedFrames(tag rawTag) ([]span, error) {
-	frames, err := frameSpans(tag.body, tag.version == 4)
+	frames, err := frameSpans(tag.body, tag.version == 4, false)
 	if err != nil {
 		return nil, err
 	}
-	if other, err := frameSpans(tag.body, tag.version != 4); err == nil && !slices.Equal(readSpans(frames), readSpans(other)) {
+	// Whether this second walk reaches the end does not matter: see twoReadings.
+	other, _ := frameSpans(tag.body, tag.version != 4, true)
+	if twoReadings(frames, other) {
 		return nil, refusal(ReasonAmbiguousSizes)
 	}
 	if len(tag.body) > 0 && len(frames) == 0 {
@@ -505,8 +556,68 @@ func checkedFrames(tag rawTag) ([]span, error) {
 		if f.format != 0 && slices.Contains(readFrames, f.id) {
 			return nil, refusal(ReasonFrameFlags, fmt.Sprintf("%s has format flags %#02x", f.id, f.format))
 		}
+		if f.status != 0 && slices.Contains(replaceableFrames, f.id) {
+			return nil, refusal(ReasonFrameFlags, fmt.Sprintf("%s has status flags %#02x", f.id, f.status))
+		}
 	}
 	return frames, nil
+}
+
+// twoReadings reports whether a tag's frames, as its version reads sizes, and
+// the frames found reading sizes in the other version's form (other) are two
+// different answers to what would be read and replaced.
+//
+// Old iTunes versions wrote plain sizes into ID3v2.4 tags, and other writers
+// synchsafe sizes into ID3v2.3 tags. Such a tag nearly always fails the first
+// walk, since a size read wrongly ends a frame in the middle of the next. But
+// the bytes there may happen to read as a frame, or as padding, and then a
+// "frame" to replace could be bytes inside a frame to keep, or a real genre
+// frame could go unseen inside another and get a second one beside it.
+//
+// The other walk is not asked to account for the whole tag, as the first is:
+// if the tag really is in the other form, it may still have a frame of no
+// size in it, or junk after its frames, and a walk that gave up there would
+// hide exactly the frames that matter. So that walk steps over empty frames
+// and goes as far as frames go, and what it found up to there counts. The
+// rule:
+//
+//   - every readFrames frame the other walk found must be one the first walk
+//     found, at the same place with the same length and flags; and
+//   - every readFrames frame of the first walk that starts before the point
+//     the other walk got to must be one the other walk found too.
+//
+// A walk that found no frame got nowhere and says nothing: with a first frame
+// that only reads one way, the other form has nothing for it. Frames of under
+// 128 bytes read the same both ways, so the two walks agree up to the first
+// larger frame, and tags of small frames always pass.
+//
+// Where the two differ over other frames only, it does not matter which is
+// right: those bytes are copied as they are, however they divide into frames.
+// That is common and harmless: a last frame of 128 bytes or more, read in the
+// other form, is larger and ends in the padding.
+//
+// What this costs: a sound tag is refused when a frame of 128 bytes or more
+// that is not too large (its other reading must still end inside the tag) is
+// followed closely by one of the readFrames frames. What it cannot see: a tag
+// in the other form whose other walk stops, on something that is no frame,
+// before the frames that matter.
+func twoReadings(frames, other []span) bool {
+	read, otherRead := readSpans(frames), readSpans(other)
+	for _, f := range otherRead {
+		if !slices.Contains(read, f) {
+			return true
+		}
+	}
+	reached := 0
+	if len(other) > 0 {
+		reached = other[len(other)-1].end
+	}
+	for _, f := range read {
+		if f.start < reached && !slices.Contains(otherRead, f) {
+			return true
+		}
+	}
+	return false
 }
 
 // readSpans is the frames among spans that are read or replaced (readFrames).
@@ -524,35 +635,41 @@ func readSpans(spans []span) []span {
 // sizes as synchsafe (ID3v2.4) or plain (ID3v2.3) numbers, and refuses the
 // body (ReasonMalformed) unless the frames account for all of it: each has an
 // ID of capitals and digits and a size above zero, each ends inside the tag,
-// and what follows the last is padding of zero bytes and nothing else.
+// and what follows the last is padding of zero bytes and nothing else. With
+// the error it returns the frames it found up to there. With skipEmpty a
+// frame of no size is stepped over instead of refused.
 //
 // The id3v2 library stops reading at a frame of no size and at a size that is
 // not valid, without an error, so in both cases planning has not seen the
 // whole tag.
-func frameSpans(body []byte, synchsafeSizes bool) ([]span, error) {
+func frameSpans(body []byte, synchsafeSizes, skipEmpty bool) ([]span, error) {
 	var spans []span
 	pos := 0
 	for len(body)-pos >= frameHeaderLen && body[pos] != 0 {
 		id := body[pos : pos+frameIDLen]
 		if !isFrameID(id) {
-			return nil, refusal(ReasonMalformed, fmt.Sprintf("no frame where one should start, at byte %d of the tag", tagHeaderLen+pos))
+			return spans, refusal(ReasonMalformed, fmt.Sprintf("no frame where one should start, at byte %d of the tag", tagHeaderLen+pos))
 		}
 		size, ok := frameSize(body[pos+frameIDLen:], synchsafeSizes)
 		if !ok {
-			return nil, refusal(ReasonMalformed, fmt.Sprintf("the size of frame %s is not valid", id))
+			return spans, refusal(ReasonMalformed, fmt.Sprintf("the size of frame %s is not valid", id))
+		}
+		if size == 0 && skipEmpty {
+			pos += frameHeaderLen
+			continue
 		}
 		if size == 0 {
-			return nil, refusal(ReasonMalformed, fmt.Sprintf("frame %s has no size", id))
+			return spans, refusal(ReasonMalformed, fmt.Sprintf("frame %s has no size", id))
 		}
 		end := pos + frameHeaderLen + size
 		if end > len(body) {
-			return nil, refusal(ReasonMalformed, fmt.Sprintf("frame %s runs past the end of the tag", id))
+			return spans, refusal(ReasonMalformed, fmt.Sprintf("frame %s runs past the end of the tag", id))
 		}
-		spans = append(spans, span{id: string(id), start: pos, end: end, format: body[pos+frameFormatOffset]})
+		spans = append(spans, span{id: string(id), start: pos, end: end, status: body[pos+frameStatusOffset], format: body[pos+frameFormatOffset]})
 		pos = end
 	}
 	if len(bytes.Trim(body[pos:], "\x00")) > 0 {
-		return nil, refusal(ReasonMalformed, fmt.Sprintf("no frame where one should start, at byte %d of the tag", tagHeaderLen+pos))
+		return spans, refusal(ReasonMalformed, fmt.Sprintf("no frame where one should start, at byte %d of the tag", tagHeaderLen+pos))
 	}
 	return spans, nil
 }
@@ -597,10 +714,14 @@ func yearFrame(version byte) string {
 // them without a word is worse than keeping one that may be stale.
 func rebuilt(old rawTag, frames []span, add Fields) ([]byte, error) {
 	var fresh []byte
+	tooLong := false
 	replaced := map[string]bool{}
 	put := func(id, text string, replaces ...string) {
 		if text == "" {
 			return
+		}
+		if len(textBody(text, old.version)) > maxNewFrameBody {
+			tooLong = true
 		}
 		fresh = append(fresh, textFrame(id, text, old.version)...)
 		for _, r := range replaces {
@@ -610,6 +731,9 @@ func rebuilt(old rawTag, frames []span, add Fields) ([]byte, error) {
 	put(frameGenre, add.Genre, frameGenre)
 	put(FrameLabel, add.Label, FrameLabel)
 	put(yearFrame(old.version), add.Year, frameYear, frameRecordingTime)
+	if tooLong { // checkValues refuses these with the detail; this is the last line
+		return nil, refusal(ReasonInvalidValue, "a value is too long for its frame")
+	}
 
 	// The old body with the replaced frames cut out of it.
 	body := fresh
@@ -651,10 +775,25 @@ func rebuilt(old rawTag, frames []span, add Fields) ([]byte, error) {
 	return append(header, body...), nil
 }
 
-// textFrame is a text frame holding text, with no flags. ID3v2.4 text is
-// UTF-8. ID3v2.3 has no UTF-8: text that fits ISO-8859-1 is written so, and
-// any other as UTF-16, little-endian with a byte-order mark.
+// textFrame is a text frame holding text, with no flags.
 func textFrame(id, text string, version byte) []byte {
+	body := textBody(text, version)
+	frame := []byte(id)
+	if version == 4 {
+		frame = append(frame, putSynchsafe(len(body))...)
+	} else {
+		n := len(body)
+		frame = append(frame, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	}
+	frame = append(frame, 0, 0) // flags
+	return append(frame, body...)
+}
+
+// textBody is the body of a text frame holding text: the encoding's byte,
+// then the text, with no terminator. ID3v2.4 text is UTF-8. ID3v2.3 has no
+// UTF-8: text that fits ISO-8859-1 is written so, and any other as UTF-16,
+// little-endian with a byte-order mark.
+func textBody(text string, version byte) []byte {
 	var body []byte
 	switch {
 	case version == 4:
@@ -670,15 +809,7 @@ func textFrame(id, text string, version byte) []byte {
 			body = append(body, byte(u), byte(u>>8))
 		}
 	}
-	frame := []byte(id)
-	if version == 4 {
-		frame = append(frame, putSynchsafe(len(body))...)
-	} else {
-		n := len(body)
-		frame = append(frame, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
-	}
-	frame = append(frame, 0, 0) // flags
-	return append(frame, body...)
+	return body
 }
 
 func isLatin1(s string) bool {

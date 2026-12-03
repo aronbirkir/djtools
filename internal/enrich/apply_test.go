@@ -802,6 +802,37 @@ func TestApplyRefusesFormatFlagsOnTheFramesItReads(t *testing.T) {
 	}
 }
 
+// A replaced frame's status flags would go with it: read-only among them,
+// which says the frame is not to be changed. Frames that stay keep theirs.
+func TestApplyRefusesStatusFlagsOnTheFramesItReplaces(t *testing.T) {
+	for _, version := range []byte{3, 4} {
+		for _, id := range replaceableFrames {
+			for bit := 0; bit < 8; bit++ {
+				flag := byte(1) << bit
+				path := filepath.Join(t.TempDir(), "t.mp3")
+				content := rawFile(version, 0,
+					rawFrame(version, frameArtist, [2]byte{}, latin1(testArtist)),
+					rawFrame(version, id, [2]byte{flag, 0}, latin1("1999")))
+				writeRaw(t, path, content)
+				t.Run(fmt.Sprintf("v2.%d %s flag %#02x", version, id, flag), func(t *testing.T) {
+					wantRefused(t, entryFor(t, path, Fields{Genre: "Deep House", Label: "New Label", Year: "2015"}), ReasonFrameFlags, path, content)
+					if got := WriteRefusal(path); !strings.HasPrefix(got, ReasonFrameFlags) {
+						t.Errorf("WriteRefusal = %q, want %q", got, ReasonFrameFlags)
+					}
+				})
+			}
+		}
+		// Artist and title are read, never replaced.
+		kept := rawFrame(version, frameArtist, [2]byte{0xff, 0}, latin1(testArtist))
+		path := filepath.Join(t.TempDir(), "t.mp3")
+		writeRaw(t, path, rawFile(version, 0, kept, rawFrame(version, frameTitle, [2]byte{0xff, 0}, latin1(testTitle))))
+		mustApply(t, entryFor(t, path, Fields{Genre: "Deep House"}))
+		if !bytes.Contains(mustRead(t, path), kept) {
+			t.Errorf("v2.%d: a kept frame with status flags is not in the file as it was", version)
+		}
+	}
+}
+
 // A tag whose frame sizes are written in the other version's form can, by
 // chance, be walked in its own version's form too, to a different set of
 // frames. Then a "frame" to replace may be bytes inside a frame to keep.
@@ -844,6 +875,8 @@ func TestApplyRefusesValuesThatAreNotCleanText(t *testing.T) {
 		"not \xff UTF-8", "a\x00b", "tab\there", "line\nbreak", "escape\x1b[31m", "delete\x7f", "next\u0085line", "c1\u009fend",
 		" leading", "trailing ", "\u00a0no-break", "\u3000wide", "   ", "\t",
 		"mark\ufeff", "\ufeffmark", "replaced\ufffd",
+		"zero\u200bwidth", "join\u200der", "left\u200eto-right", "right\u200fto-left", "soft\u00adhyphen", "word\u2060joiner",
+		"line\u2028separator", "paragraph\u2029separator",
 	}
 	for _, v := range bad {
 		wantRefused(t, entryFor(t, path, Fields{Genre: v}), ReasonInvalidValue, path, before)
@@ -851,7 +884,7 @@ func TestApplyRefusesValuesThatAreNotCleanText(t *testing.T) {
 		wantRefused(t, entryFor(t, path, Fields{Genre: "Deep House", Label: v, Year: "2015"}), ReasonInvalidValue, path, before)
 	}
 	// What readers take for a reference to the ID3v1 genre list.
-	for _, v := range []string{"(17)", "(RX)", "(17)Rock", "((not a reference)", "17", "0", "255"} {
+	for _, v := range []string{"(17)", "(RX)", "(17)Rock", "((not a reference)", "17", "0", "255", genreKeywordRemix, genreKeywordCover} {
 		wantRefused(t, entryFor(t, path, Fields{Genre: v}), ReasonInvalidValue, path, before)
 	}
 	// The reason shows the value without its control characters.
@@ -859,14 +892,16 @@ func TestApplyRefusesValuesThatAreNotCleanText(t *testing.T) {
 	if len(res.Failures) != 1 || strings.ContainsRune(res.Failures[0].Reason, '\x1b') {
 		t.Errorf("result %+v", res)
 	}
-	for _, v := range []string{"Drum & Bass", "R&B/Soul", "2 Step", "80s", "Hi-NRG", "Deep House (Classic)", "Motörhead Música", "日本"} {
+	for _, v := range []string{"Drum & Bass", "R&B/Soul", "2 Step", "80s", "Hi-NRG", "Deep House (Classic)", "Motörhead Música", "日本",
+		strings.ToLower(genreKeywordRemix), genreKeywordRemix + " House", "Rx"} {
 		mustApply(t, entryFor(t, path, Fields{Genre: v}))
 		if got := readBack(t, path).Genre; got != v {
 			t.Errorf("Genre = %q, want %q", got, v)
 		}
 	}
-	// The genre rule is the genre's alone.
+	// The genre rules are the genre's alone.
 	mustApply(t, entryFor(t, path, Fields{Label: "17"}))
+	mustApply(t, entryFor(t, path, Fields{Label: genreKeywordRemix}))
 }
 
 // A file its owner may not write to is taken as marked "leave alone":
@@ -1159,5 +1194,139 @@ func TestANewFileThatCannotBeRemovedIsNamedInTheReason(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), dir) {
 		t.Errorf("the reason carries the folder's path: %q", err)
+	}
+}
+
+// The walk in the other version's form is only as good as the tag is clean,
+// and tags are not: a frame of no size, say, ends a strict walk. It must not
+// end the search for a frame the first walk has swallowed.
+func TestApplyRefusesTwoReadingsEvenWhenOneDoesNotReachTheEnd(t *testing.T) {
+	header := func(id string, sizeForm byte, n int) []byte {
+		return append(append([]byte(id), rawSize(sizeForm, n)...), 0, 0)
+	}
+	filler := func(n int) []byte { return bytes.Repeat([]byte{0x55}, n) }
+	techno := latin1("Techno")
+
+	// An ID3v2.3 header over frames written with synchsafe sizes. PRIV holds
+	// 256 bytes, which read as a plain size is 512: to the end of the tag,
+	// over a frame of no size and the real genre frame.
+	realGenre := append(header(frameGenre, 4, len(techno)), techno...)
+	tail := bytes.Join([][]byte{header("TXXX", 4, 0), realGenre}, nil)
+	swallowed := rawFile(3, 0,
+		rawFrame(3, frameArtist, [2]byte{}, latin1(testArtist)),
+		header("PRIV", 4, 256), filler(256), tail, make([]byte, 256-len(tail)))
+
+	// The same, with something that is no frame after the real genre frame.
+	junk := bytes.Join([][]byte{realGenre, []byte("junk, not a frame")}, nil)
+	beforeJunk := rawFile(3, 0,
+		rawFrame(3, frameArtist, [2]byte{}, latin1(testArtist)),
+		header("PRIV", 4, 256), filler(256), junk, make([]byte, 256-len(junk)))
+
+	// An ID3v2.3 header again, synchsafe sizes: the genre frame itself holds
+	// 200 bytes, read as plain 328, over the label frame after it. The walk
+	// in the other form ends at a frame of no size after that.
+	longGenre := append(append(header(frameGenre, 4, 200), techno...), make([]byte, 200-len(techno))...)
+	label := rawFrame(3, FrameLabel, [2]byte{}, latin1("Old Label"))
+	cutting := rawFile(3, 0,
+		rawFrame(3, frameArtist, [2]byte{}, latin1(testArtist)),
+		longGenre, label, header("TXXX", 4, 0), make([]byte, 128-len(label)-frameHeaderLen))
+
+	for name, content := range map[string][]byte{
+		"a genre frame swallowed, after a frame of no size": swallowed,
+		"a genre frame swallowed, before junk":              beforeJunk,
+		"a genre frame that reads longer, over the label":   cutting,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "t.mp3")
+			writeRaw(t, path, content)
+			planned, state, err := readState(path)
+			if err != nil {
+				t.Fatalf("test is broken: planning cannot read the file: %v", err)
+			}
+			if got := WriteRefusal(path); got != ReasonAmbiguousSizes {
+				t.Errorf("WriteRefusal = %q, want %q", got, ReasonAmbiguousSizes)
+			}
+			e := Entry{Path: path, File: planned.Fields, Planned: state, New: Fields{Genre: "Deep House"}}
+			wantRefused(t, e, ReasonAmbiguousSizes, path, content)
+		})
+	}
+}
+
+// The other form's walk says nothing when it finds nothing: a first frame
+// whose size only reads one way is no sign of the other form.
+func TestApplyWritesWhenTheOtherReadingFindsNoFrame(t *testing.T) {
+	for _, version := range []byte{3, 4} {
+		// 0x90 bytes: not a synchsafe size, and as a plain size in a v2.4
+		// tag (two bytes, 0x01 0x10) far past the end of the tag.
+		big := rawFrame(version, "PRIV", [2]byte{}, bytes.Repeat([]byte{0x55}, 0x90))
+		genre := rawFrame(version, frameGenre, [2]byte{}, latin1(GenericGenres[0]))
+		path := filepath.Join(t.TempDir(), "t.mp3")
+		writeRaw(t, path, rawFile(version, 0, big, genre))
+		mustApply(t, entryFor(t, path, Fields{Genre: "Deep House"}))
+		want := rawFile(version, 0, rawFrame(version, frameGenre, [2]byte{}, plainText(version, "Deep House")), big)
+		if got := mustRead(t, path); !bytes.Equal(got, want) {
+			t.Errorf("v2.%d: the file is\n%q\nwant\n%q", version, got, want)
+		}
+	}
+}
+
+// A new frame is kept short enough that its size is the same bytes read as
+// ID3v2.3 writes sizes and as ID3v2.4 does, so no reader can take it for
+// another length.
+func TestApplyRefusesAValueTooLongForAFrameThatReadsOneWay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.mp3")
+	writeMP3(t, path, testArtist, testTitle, Fields{})
+	before := mustRead(t, path)
+	ascii := strings.Repeat("a", maxNewFrameBody-1)        // one byte each, after the encoding byte
+	cyrillic := strings.Repeat("ж", (maxNewFrameBody-3)/2) // two bytes each in UTF-16, after encoding byte and mark
+	han := strings.Repeat("語", (maxNewFrameBody-1)/3)      // three bytes each in UTF-8
+	for _, v := range []string{ascii + "a", cyrillic + "ж", han + "語"} {
+		wantRefused(t, entryFor(t, path, Fields{Label: v}), ReasonInvalidValue, path, before)
+		wantRefused(t, entryFor(t, path, Fields{Genre: v}), ReasonInvalidValue, path, before)
+	}
+	for _, version := range []byte{3, 4} {
+		for _, v := range []string{ascii, cyrillic, han} {
+			artist := rawFrame(version, frameArtist, [2]byte{}, latin1(testArtist))
+			writeRaw(t, path, rawFile(version, 0, artist))
+			mustApply(t, entryFor(t, path, Fields{Label: v}))
+			after := mustRead(t, path)
+			size := after[tagHeaderLen+frameIDLen : tagHeaderLen+frameIDLen+frameSizeLen]
+			if !bytes.Equal(rawSize(3, int(size[3])), size) || !bytes.Equal(rawSize(4, int(size[3])), size) {
+				t.Errorf("v2.%d: the new frame's size % x does not read the same in both forms", version, size)
+			}
+			if got := readBack(t, path).Label; got != v {
+				t.Errorf("v2.%d: Label = %q, want %q", version, got, v)
+			}
+		}
+	}
+}
+
+// The new file is made beside the old one under the old one's name and more.
+// A name near the longest a folder takes leaves no room for that.
+func TestAFileNameTooLongToWriteBesideIsRefusedBeforeTheWrite(t *testing.T) {
+	const ext = ".mp3"
+	dir := t.TempDir()
+	fits := filepath.Join(dir, strings.Repeat("a", maxFileName-tempNameExtra-len(ext))+ext)
+	long := filepath.Join(dir, strings.Repeat("b", maxFileName-tempNameExtra-len(ext)+1)+ext)
+	for _, path := range []string{fits, long} {
+		if err := os.WriteFile(path, []byte(fakeMPEG), 0o644); err != nil {
+			t.Skipf("cannot make a file with a name of %d bytes here: %v", len(filepath.Base(path)), err)
+		}
+	}
+	if got := WriteRefusal(fits); got != "" {
+		t.Errorf("WriteRefusal of a name that leaves room = %q", got)
+	}
+	mustApply(t, entryFor(t, fits, Fields{Genre: "Deep House"}))
+
+	before := mustRead(t, long)
+	if got := WriteRefusal(long); got != ReasonNameTooLong {
+		t.Errorf("WriteRefusal = %q, want %q", got, ReasonNameTooLong)
+	}
+	res := Apply([]Entry{entryFor(t, long, Fields{Genre: "Deep House"})})
+	if res.Written != 0 || len(res.Failures) != 1 || res.Failures[0].Reason != ReasonNameTooLong {
+		t.Errorf("result %+v", res)
+	}
+	if !bytes.Equal(mustRead(t, long), before) {
+		t.Error("the file was changed")
 	}
 }
