@@ -182,8 +182,9 @@ token.
 cd /path/to/collection
 export DISCOGS_TOKEN=...                                  # never commit this
 
-# 1. A small dry run: 50 tracks, genres only. No tag and no review file is
-#    written; the lookups are saved in the cache next to the XML.
+# 1. A small dry run: genres only, stopping at 50 tracks with an update. No tag
+#    and no review file is written; the lookups are saved in the cache next to
+#    the XML.
 dj enrich --dry-run --fields genre --limit 50
 
 # 2. Read the table: the matches, and the files under WOULD NOT BE WRITTEN.
@@ -309,7 +310,7 @@ away typed-ahead input either.
 | `--music` | `music` | music folder |
 | `--fields` | `genre,label,year` | the fields to work on; `--fields genre` for genres alone |
 | `--folder` | none | only tracks under this folder |
-| `--limit` | `0` | look at no more than this many tracks (0 = all; a negative number is an error) |
+| `--limit` | `0` | stop once this many tracks have an update proposed; tracks that are already complete or have no usable match do not count (0 = no limit; a negative number is an error) |
 | `--dry-run` | off | show what would be written; write no tag and no review file |
 | `--review` | none | review CSV: written when it does not exist, applied when it does |
 | `--yes` | off | skip the yes-or-no prompt (edited review rows are still asked about) |
@@ -349,6 +350,29 @@ The second tool, **MP3 Rename**, is `dj rename` with a window. It works the same
 as MP3 Renamer: pick a folder, adjust the pattern, check the preview (with a Skipped
 tab listing what was left alone and why), and confirm. Its folder and pattern are
 remembered separately from the prune settings.
+
+The third tool, **Enrich**, is `dj enrich` with a window, without the review file.
+Press Look up, read the list, tick the tracks to write, and confirm:
+
+- **What it works on:** the export and the music folder set on the Rekordbox Prune
+  screen, an optional folder inside the music folder, and the fields ticked (genre
+  by default). "Stop at" counts tracks with an update proposed, as `--limit` does.
+- **The list:** strong matches start ticked, medium ones do not. When Discogs
+  offered more than one style for the release, each is a button under the row:
+  the one chosen is what gets written, and nothing else can be chosen. A row whose
+  file would be refused says why and cannot be ticked. The Not matched tab lists
+  the skipped tracks and the failed lookups with their reasons.
+- **Listening:** Play on a row plays its file (macOS only), one at a time; the
+  `+30s` button beside it skips ahead, past an intro. Playing only reads the file.
+- **Writing:** the ticked rows are written after a confirmation, through the same
+  write step and the same checks as the CLI. Written rows leave the list. rekordbox
+  is not changed: reload the tags there to see the new values.
+- **The token:** `DISCOGS_TOKEN` when the app is started with it set. Otherwise
+  paste the token once on the screen; it is kept in the macOS Keychain (the item
+  "djtools: Discogs token"), never in the config file. On other systems only the
+  variable works.
+- **The cache:** the app and `dj enrich` share `enrich-cache.json` next to the XML,
+  so a lookup done by one is not repeated by the other.
 
 ```sh
 make run      # run from source

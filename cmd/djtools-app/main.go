@@ -40,8 +40,9 @@ type appUI struct {
 	sysTheme     systemTheme
 	prune        *pruneView
 	rename       *renameView
+	enrich       *enrichView
 	tool         string
-	navButtons   [2]widget.Clickable
+	navButtons   [3]widget.Clickable
 }
 
 func run(window *app.Window) error {
@@ -58,8 +59,9 @@ func run(window *app.Window) error {
 	}
 	ui.prune = newPruneView(window, ui.cfg, home, ui.saveConfig)
 	ui.rename = newRenameView(window, ui.cfg, home, ui.saveConfig)
+	ui.enrich = newEnrichView(window, ui.cfg, home, ui.saveConfig, ui.prune.paths, newTokenStore(), newPlayer())
 	ui.tool = ui.cfg.Tool
-	if ui.tool != toolRename {
+	if ui.tool != toolRename && ui.tool != toolEnrich {
 		ui.tool = toolPrune
 	}
 	ui.sysTheme.watch(window)
@@ -76,8 +78,12 @@ func run(window *app.Window) error {
 			if ui.rename.state.phase == renameApplying {
 				log.Print("finishing the rename run before exiting")
 			}
+			// Lookups stop after the request in hand and save their cache;
+			// writing tags stops before the next file.
+			ui.enrich.stop()
 			ui.prune.wg.Wait()
 			ui.rename.wg.Wait()
+			ui.enrich.wg.Wait()
 			return e.Err
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
@@ -92,6 +98,7 @@ func run(window *app.Window) error {
 func (ui *appUI) saveConfig() {
 	ui.prune.fillConfig(&ui.cfg)
 	ui.rename.fillConfig(&ui.cfg)
+	ui.enrich.fillConfig(&ui.cfg)
 	ui.cfg.Theme = ui.themeMode
 	ui.cfg.Tool = ui.tool
 	if err := saveConfig(ui.cfg); err != nil {
@@ -106,22 +113,30 @@ func (ui *appUI) update(gtx C) {
 			ui.saveConfig()
 		}
 	}
-	for i, tool := range []string{toolPrune, toolRename} {
+	for i, tool := range []string{toolPrune, toolRename, toolEnrich} {
 		if ui.navButtons[i].Clicked(gtx) && ui.tool != tool {
 			ui.tool = tool
-			// Neither dialog belongs to a screen that is no longer showing.
+			// No dialog belongs to a screen that is no longer showing.
 			ui.rename.state.cancelConfirm()
 			ui.prune.state.cancelConfirm()
+			ui.enrich.state.cancelConfirm()
 			ui.saveConfig()
 		}
 	}
-	// Only the showing tool reads input (both listen for Esc, for one
-	// thing), but the hidden one still drains its workers' results.
-	if ui.tool == toolRename {
+	// Only the showing tool reads input (all listen for Esc, for one thing),
+	// but the hidden ones still drain their workers' results.
+	switch ui.tool {
+	case toolRename:
 		ui.prune.drain()
+		ui.enrich.drain()
 		ui.rename.update(gtx)
-	} else {
+	case toolEnrich:
+		ui.prune.drain()
 		ui.rename.drain()
+		ui.enrich.update(gtx)
+	default:
+		ui.rename.drain()
+		ui.enrich.drain()
 		ui.prune.update(gtx)
 	}
 }
@@ -133,16 +148,22 @@ func (ui *appUI) Layout(gtx C, th *material.Theme) D {
 		layout.Rigid(func(gtx C) D { return ui.layoutSidebar(gtx, th) }),
 		layout.Flexed(1, func(gtx C) D {
 			return layout.UniformInset(unit.Dp(24)).Layout(gtx, func(gtx C) D {
-				if ui.tool == toolRename {
+				switch ui.tool {
+				case toolRename:
 					return ui.rename.Layout(gtx, th)
+				case toolEnrich:
+					return ui.enrich.Layout(gtx, th)
 				}
 				return ui.prune.Layout(gtx, th)
 			})
 		}),
 	)
-	if ui.tool == toolRename {
+	switch ui.tool {
+	case toolRename:
 		ui.rename.layoutModal(gtx, th)
-	} else {
+	case toolEnrich:
+		ui.enrich.layoutModal(gtx, th)
+	default:
 		ui.prune.layoutModal(gtx, th)
 	}
 	return D{Size: gtx.Constraints.Max}
@@ -166,6 +187,10 @@ func (ui *appUI) layoutSidebar(gtx C, th *material.Theme) D {
 				vspace(4),
 				layout.Rigid(func(gtx C) D {
 					return navItem(gtx, th, &ui.navButtons[1], "MP3 Rename", ui.tool == toolRename)
+				}),
+				vspace(4),
+				layout.Rigid(func(gtx C) D {
+					return navItem(gtx, th, &ui.navButtons[2], "Enrich", ui.tool == toolEnrich)
 				}),
 				layout.Flexed(1, layout.Spacer{}.Layout),
 				layout.Rigid(func(gtx C) D {

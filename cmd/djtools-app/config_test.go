@@ -122,3 +122,19 @@ func TestUniqueReportPath(t *testing.T) {
 		}
 	}
 }
+
+func TestEnrichSettingsDefaultToGenreAndFifty(t *testing.T) {
+	d := defaultConfig()
+	if !d.EnrichGenre || d.EnrichLabel || d.EnrichYear || d.EnrichLimit != defaultEnrichLimit {
+		t.Errorf("defaults = genre %v, label %v, year %v, limit %q", d.EnrichGenre, d.EnrichLabel, d.EnrichYear, d.EnrichLimit)
+	}
+	// A config file from before the Enrich screen keeps those defaults.
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"tool":"`+toolRename+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := loadConfigFrom(path, d)
+	if !got.EnrichGenre || got.EnrichLimit != defaultEnrichLimit || got.Tool != toolRename {
+		t.Errorf("an older file gave genre %v, limit %q, tool %q", got.EnrichGenre, got.EnrichLimit, got.Tool)
+	}
+}

@@ -112,6 +112,36 @@ type Entry struct {
 	OtherStyles []string
 }
 
+// Styles is the genre proposed for e followed by the other styles its release
+// offered: what the genre may be changed to. Nil when no genre is proposed.
+func (e Entry) Styles() []string {
+	if e.New.Genre == "" {
+		return nil
+	}
+	return append([]string{e.New.Genre}, e.OtherStyles...)
+}
+
+// WithStyle is e with style as its proposed genre, when style is one of
+// Styles; otherwise e as it is and false. The offer stays whole: it is turned
+// so that style comes first, so choosing OtherStyles[0] again and again goes
+// through every style and back to the first. e itself is not changed.
+func (e Entry) WithStyle(style string) (Entry, bool) {
+	styles := e.Styles()
+	for i, s := range styles {
+		if s != style {
+			continue
+		}
+		turned := append(append([]string{}, styles[i:]...), styles[:i]...)
+		e.New.Genre = turned[0]
+		e.OtherStyles = nil
+		if len(turned) > 1 {
+			e.OtherStyles = turned[1:]
+		}
+		return e, true
+	}
+	return e, false
+}
+
 // Plan is everything one run would do, worked out before any file is touched.
 type Plan struct {
 	Entries   []Entry // sorted by Path
@@ -215,10 +245,23 @@ func (s FieldSet) needsWork(f Fields) bool {
 // row. When the
 // source rejects the credentials it returns ErrUnauthorized and no plan.
 func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, progress func(Progress)) (*Plan, error) {
+	return BuildUpTo(ctx, tracks, src, fields, 0, progress)
+}
+
+// BuildUpTo is Build that stops once limit tracks have been proposed an
+// update; 0 means no limit. Only a track that ends up in Entries counts: one
+// that is already complete, or was skipped or failed, does not, so a track
+// the library still calls generic after its file was written, and one that
+// never matches, cannot use the limit up run after run. The tracks after the
+// last one counted are not read and not reported to progress.
+func BuildUpTo(ctx context.Context, tracks []Track, src Source, fields FieldSet, limit int, progress func(Progress)) (*Plan, error) {
 	p := &Plan{Fields: fields}
 	defer p.sort() // on every way out, so a partial plan is ordered too
 	failedInARow := 0
 	for i, t := range tracks {
+		if limit > 0 && len(p.Entries) >= limit {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return p, err
 		}
@@ -356,12 +399,14 @@ func lender(rest []Candidate) (Candidate, bool) {
 	return Candidate{}, false
 }
 
-// specificStyles is the styles that may become a genre: trimmed, and without
-// the generic ones.
+// specificStyles is the styles that may become a genre: trimmed, without the
+// generic ones, and each once, where it first comes.
 func specificStyles(styles []string) []string {
 	var specific []string
+	seen := map[string]bool{}
 	for _, style := range styles {
-		if style = strings.TrimSpace(style); !IsGeneric(style) {
+		if style = strings.TrimSpace(style); !IsGeneric(style) && !seen[style] {
+			seen[style] = true
 			specific = append(specific, style)
 		}
 	}

@@ -64,7 +64,7 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 	fs.StringVar(&cfg.xmlPath, "xml", "rekordbox.xml", "rekordbox XML export")
 	fs.StringVar(&cfg.musicDir, "music", "music", "music folder")
 	fs.StringVar(&cfg.folder, flagFolder, "", "only tracks under this folder")
-	fs.IntVar(&cfg.limit, flagLimit, 0, "look at no more than this many tracks; counts the tracks selected from the XML, before their files are read (0 means all)")
+	fs.IntVar(&cfg.limit, flagLimit, 0, "stop once this many tracks have an update proposed; tracks that are already complete or have no usable match do not count (0 means no limit)")
 	fs.BoolVar(&cfg.dryRun, flagDryRun, false, "show what would be written, change nothing: no tag, and no review file")
 	fs.BoolVar(&cfg.yes, flagYes, false, "skip the confirmation prompt; it is still asked when a review file has rows whose values were changed")
 	fs.StringVar(&cfg.reviewPath, flagReview, "",
@@ -211,6 +211,9 @@ const (
 	// msgFields opens the list of fields the run works on, in the first line
 	// of stdout.
 	msgFields = "fields"
+	// msgStoppingAt follows the count of tracks in that line when --limit is
+	// given; its number is the limit.
+	msgStoppingAt = "stopping at %d with an update"
 	// msgNoLookup follows the number of tracks dealt with without a lookup.
 	msgNoLookup = "needed no lookup"
 	// msgPace follows a source's name in the pace note and takes its interval;
@@ -387,23 +390,19 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 		fmt.Fprintf(stderr, errPrefix+"%v\n", err)
 		return exitStopped
 	}
-	coll, musicDir, err := library(cfg)
+	sel, err := SelectFrom(cfg.xmlPath, cfg.musicDir, cfg.folder, cfg.fields)
 	if err != nil {
 		return fail(err)
 	}
-	folder := ""
-	if cfg.folder != "" {
-		if folder, err = filepath.Abs(cfg.folder); err != nil {
-			return fail(err)
-		}
+	musicDir, tracks := sel.MusicDir, sel.Tracks
+	if sel.NoneUnderMusic() {
+		noteNoneUnder(stderr, sel.InLibrary, musicDir)
 	}
-
-	noteNoneUnderMusic(stderr, coll, musicDir)
-	tracks := Select(coll, musicDir, rekordbox.CurrentHost(), folder, cfg.fields)
-	if cfg.limit > 0 && len(tracks) > cfg.limit {
-		tracks = tracks[:cfg.limit]
+	if cfg.limit > 0 {
+		fmt.Fprintf(stdout, "%d tracks to look up, "+msgStoppingAt+" (%s: %s)\n", len(tracks), cfg.limit, msgFields, cfg.fields)
+	} else {
+		fmt.Fprintf(stdout, "%d tracks to look up (%s: %s)\n", len(tracks), msgFields, cfg.fields)
 	}
-	fmt.Fprintf(stdout, "%d tracks to look up (%s: %s)\n", len(tracks), msgFields, cfg.fields)
 
 	// Said as it happens: the summary may be a long way off.
 	sw, _ := src.(switcher)
@@ -414,11 +413,8 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 		fmt.Fprintln(stderr, note)
 	}
 	printer := &progressPrinter{w: stderr, verbose: cfg.verbose}
-	plan, err := Build(ctx, tracks, src, cfg.fields, printer.track)
+	plan, err := sel.Plan(ctx, src, cfg.fields, cfg.limit, printer.track)
 	printer.finish()
-	if plan != nil {
-		plan.Refused = refusals(plan.Entries, musicDir)
-	}
 	if err != nil {
 		// A run that stops early still shows what it found.
 		if plan != nil && len(plan.Entries)+len(plan.Skipped)+len(plan.Failed)+plan.Unchanged > 0 {
@@ -576,9 +572,24 @@ func noteNoneUnderMusic(stderr io.Writer, coll *rekordbox.Collection, musicDir s
 	if len(coll.Tracks) == 0 || len(libraryTracks(coll, musicDir, rekordbox.CurrentHost())) > 0 {
 		return
 	}
+	noteNoneUnder(stderr, len(coll.Tracks), musicDir)
+}
+
+// noteNoneUnder prints that none of the library's inLibrary tracks is under
+// musicDir, and where musicDir really is when it is a link.
+func noteNoneUnder(stderr io.Writer, inLibrary int, musicDir string) {
 	hint := ""
-	if resolved, err := filepath.EvalSymlinks(musicDir); err == nil && resolved != musicDir {
+	if resolved := musicResolved(musicDir); resolved != "" {
 		hint = fmt.Sprintf(msgMusicResolves, cell(resolved))
 	}
-	fmt.Fprintf(stderr, errPrefix+msgNoneUnderMusic+"%s\n", len(coll.Tracks), cell(musicDir), hint)
+	fmt.Fprintf(stderr, errPrefix+msgNoneUnderMusic+"%s\n", inLibrary, cell(musicDir), hint)
+}
+
+// musicResolved is where musicDir really is when it is reached through a
+// link, and "" when it is where it says or cannot be resolved.
+func musicResolved(musicDir string) string {
+	if resolved, err := filepath.EvalSymlinks(musicDir); err == nil && resolved != musicDir {
+		return resolved
+	}
+	return ""
 }

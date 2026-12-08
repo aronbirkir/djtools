@@ -23,6 +23,11 @@ type Config struct {
 	Theme         ThemeMode `json:"theme"`
 	RenameFolder  string    `json:"renameFolder"`
 	RenamePattern string    `json:"renamePattern"`
+	EnrichFolder  string    `json:"enrichFolder"`
+	EnrichGenre   bool      `json:"enrichGenre"`
+	EnrichLabel   bool      `json:"enrichLabel"`
+	EnrichYear    bool      `json:"enrichYear"`
+	EnrichLimit   string    `json:"enrichLimit"`
 	Tool          string    `json:"tool"`
 }
 
@@ -30,7 +35,12 @@ type Config struct {
 const (
 	toolPrune  = "prune"
 	toolRename = "rename"
+	toolEnrich = "enrich"
 )
+
+// defaultEnrichLimit is the Enrich screen's limit until it is changed: a
+// first run small enough to read through.
+const defaultEnrichLimit = "50"
 
 // appDir is where the app keeps its settings and prune reports.
 func appDir() (string, error) {
@@ -80,6 +90,8 @@ func defaultConfig() Config {
 		MaxOrphanPct:  prune.DefaultMaxOrphanPct,
 		Theme:         ThemeSystem,
 		RenamePattern: rename.DefaultPattern,
+		EnrichGenre:   true,
+		EnrichLimit:   defaultEnrichLimit,
 		Tool:          toolPrune,
 	}
 }

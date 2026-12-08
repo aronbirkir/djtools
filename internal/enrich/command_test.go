@@ -308,6 +308,49 @@ func TestLimitAndFolderNarrowTheRun(t *testing.T) {
 	}
 }
 
+// The library goes on calling a track generic after its file was written,
+// until rekordbox reloads the tags; and a track with no match stays unmatched.
+// Neither may use up the limit, or every limited run sees the same tracks.
+func TestLimitCountsTheTracksProposedAnUpdate(t *testing.T) {
+	root := t.TempDir()
+	music := filepath.Join(root, "music")
+	if err := os.Mkdir(music, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const firstStyle, secondStyle = "Deep House", "Minimal Techno"
+	generic := GenericGenres[0]
+	src := &fakeSource{results: map[Query][]Candidate{}}
+	doc := `<DJ_PLAYLISTS><COLLECTION Entries="4">`
+	add := func(id, artist string, file Fields, style string) {
+		path := filepath.Join(music, id+".mp3")
+		writeMP3(t, path, artist, strongTitle, file)
+		doc += trackXML(id, path, generic, "", 0)
+		if style != "" {
+			src.results[Query{Artist: artist, Title: strongTitle}] = []Candidate{{Artist: artist, Styles: []string{style}}}
+		}
+	}
+	add("1", "Written Already", Fields{Genre: "Techno"}, "")
+	add("2", "Never Found", Fields{Genre: generic}, "")
+	add("3", "First Artist", Fields{Genre: generic}, firstStyle)
+	add("4", "Second Artist", Fields{Genre: generic}, secondStyle)
+	xml := filepath.Join(root, "rekordbox.xml")
+	if err := os.WriteFile(xml, []byte(doc+`</COLLECTION></DJ_PLAYLISTS>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config{xmlPath: xml, musicDir: music, fields: FieldSet{Genre: true}, dryRun: true, limit: 1}
+	_, out, _ := run(t, cfg, src, "")
+	if !strings.Contains(out, firstStyle) {
+		t.Errorf("--limit 1 proposed nothing for the first track that can be updated:\n%s", out)
+	}
+	if strings.Contains(out, secondStyle) || src.calls != 2 {
+		t.Errorf("--limit 1 went past the first update (%d lookups, want 2):\n%s", src.calls, out)
+	}
+	if first, _, _ := strings.Cut(out, "\n"); !strings.HasPrefix(first, "4 ") || !strings.Contains(first, fmt.Sprintf(msgStoppingAt, cfg.limit)) {
+		t.Errorf("the first line should count all 4 selected tracks and name the limit: %q", first)
+	}
+}
+
 func TestRunStopsWithoutAToken(t *testing.T) {
 	t.Setenv(TokenEnv, "")
 	var o, e bytes.Buffer

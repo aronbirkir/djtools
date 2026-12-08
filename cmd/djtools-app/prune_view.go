@@ -116,6 +116,12 @@ func (v *pruneView) inputs() pruneInputs {
 	}
 }
 
+// paths is the rekordbox export and the music folder as typed here. The
+// Enrich screen works on the same two and reads them from this screen.
+func (v *pruneView) paths() (xml, music string) {
+	return strings.TrimSpace(v.xml.Text()), strings.TrimSpace(v.music.Text())
+}
+
 // drain runs results that worker goroutines sent back; see drainFuncs.
 func (v *pruneView) drain() {
 	drainFuncs(v.done)
