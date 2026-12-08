@@ -399,12 +399,14 @@ func lender(rest []Candidate) (Candidate, bool) {
 	return Candidate{}, false
 }
 
-// specificStyles is the styles that may become a genre: trimmed, and without
-// the generic ones.
+// specificStyles is the styles that may become a genre: trimmed, without the
+// generic ones, and each once, where it first comes.
 func specificStyles(styles []string) []string {
 	var specific []string
+	seen := map[string]bool{}
 	for _, style := range styles {
-		if style = strings.TrimSpace(style); !IsGeneric(style) {
+		if style = strings.TrimSpace(style); !IsGeneric(style) && !seen[style] {
+			seen[style] = true
 			specific = append(specific, style)
 		}
 	}

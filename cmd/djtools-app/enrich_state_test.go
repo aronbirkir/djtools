@@ -145,12 +145,16 @@ func TestARejectedTokenIsAnErrorThatSaysSo(t *testing.T) {
 }
 
 func TestAStoppedLookupShowsWhatItFoundAndWhy(t *testing.T) {
-	for _, stop := range []error{context.Canceled, enrich.ErrThrottled, enrich.ErrTooManyFailures} {
+	for stop, want := range map[error]string{
+		context.Canceled:          noteStopped,
+		enrich.ErrThrottled:       noteThrottled,
+		enrich.ErrTooManyFailures: enrich.ErrTooManyFailures.Error(),
+	} {
 		s := &enrichState{}
 		s.startLookup()
 		s.lookupDone(lookedResult(), stop)
-		if s.phase != enrichLooked || len(s.rows) != 3 || s.note == "" {
-			t.Errorf("%v: phase %v, %d rows, note %q", stop, s.phase, len(s.rows), s.note)
+		if s.phase != enrichLooked || len(s.rows) != 3 || !strings.Contains(s.note, want) {
+			t.Errorf("%v: phase %v, %d rows, note %q, want %q in it", stop, s.phase, len(s.rows), s.note, want)
 		}
 	}
 	s := &enrichState{}
@@ -220,13 +224,29 @@ func TestWriteSummarySaysWhatWasWrittenAndWhatFailed(t *testing.T) {
 	if ok {
 		t.Error("a run with a failure is reported as a success")
 	}
-	for _, want := range []string{"3", enrich.ReasonChanged, "rekordbox", "Stopped"} {
+	for _, want := range []string{"3", enrich.ReasonChanged, msgReloadTags, msgWriteStopped} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("summary %q lacks %q", msg, want)
 		}
 	}
 	msg, ok = writeSummary(&enrich.ApplyResult{Written: 2}, false)
-	if !ok || strings.Contains(msg, "Stopped") || strings.Contains(msg, "failed") {
+	if !ok || strings.Contains(msg, msgWriteStopped) || strings.Contains(msg, msgWriteFailed) {
 		t.Errorf("a clean run gave %q, %v", msg, ok)
+	}
+}
+
+// Changing the folder or the limit must not make a rejected token look good
+// again: only a new token, or removing it, does.
+func TestARejectedTokenStaysRejectedUntilItIsReplaced(t *testing.T) {
+	s := &enrichState{}
+	s.startLookup()
+	s.lookupDone(&enrich.LookupResult{}, enrich.ErrUnauthorized)
+	s.inputsChanged()
+	if !s.tokenRejected || s.canLookup(true, true) {
+		t.Errorf("after an input changed: rejected %v, can look up %v", s.tokenRejected, s.canLookup(true, true))
+	}
+	s.tokenReplaced()
+	if s.tokenRejected || s.phase != enrichIdle || !s.canLookup(true, true) {
+		t.Errorf("after a new token: rejected %v, phase %v", s.tokenRejected, s.phase)
 	}
 }

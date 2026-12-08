@@ -2610,3 +2610,47 @@ These need the user, with the real library and a real token:
 - **Not done: the two "look at it" steps** (Task 5 step 8, Task 7 step 10). The
   app was built and its screen drawn in tests, but it was not started and looked
   at, and no Keychain item was saved, read or removed.
+
+## After the review (2026-12-08)
+
+An independent review of the branch found no defect in the write path or the
+shutdown handling. What it found, and what was done:
+
+- **A saved token could be brought back with undo and copied.** Emptying the
+  field left the token in its undo history. The field is now replaced by a new
+  one on every save, whether it works or not.
+- **A failed save could lose the stored token.** The Keychain item was deleted
+  and then added. It is now changed in place (`SecItemUpdate`) and added only
+  when there is none.
+- **A failed save was hidden behind "Discogs rejected the token".** What the
+  store says now comes first in the status line.
+- **Keychain writes ran on the UI goroutine**, and the Keychain was read when
+  the app started. Saving and removing now run off it, like reading, and the
+  token is read when the Enrich screen is first shown.
+- **Changing an input cleared a rejection.** A rejected token now stays
+  rejected until it is replaced or removed.
+- **A style listed twice made the style button stick.** `specificStyles` now
+  keeps each style once; this also tidies the command's ALSO column.
+- **Tick boxes vanished behind the confirmation and while writing.** They are
+  now drawn disabled.
+- **Every row's widgets were asked for events each frame.** Only the rows on
+  screen are asked.
+- **Stop reasons and cache errors were shown raw.** They go through
+  `enrich.Printable`.
+- **Tests:** the status and summary texts the tests look for are constants now;
+  a test that could not fail was replaced by tests of saving and removing the
+  token, of the settings never holding it, and of a stopped lookup saving its
+  cache.
+
+Left as they are:
+
+- **The cache steps exist twice**: `Run` loads, checks and saves the cache for
+  the command, and `Lookup` does the same for the app. The spec's one shared
+  function is `SelectFrom` plus `Selection.Plan`; the cache around them is not
+  shared.
+- **The command's last progress line** now comes after the pass that checks
+  each entry's file, not before. What is printed is the same.
+- **Token bytes are not zeroed** before they are freed in the cgo code; the Go
+  string holding the token lives on in any case.
+- **No test drives the screen's event handling** (`update`): Gio events are not
+  simulated. The row and widget lists are covered by the draw test only.

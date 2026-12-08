@@ -27,12 +27,20 @@ static int tokenDelete(const char *service, const char *account) {
 	return (int)st;
 }
 
+// tokenSet changes the item that is there, and adds one only when there is
+// none: an item deleted first would be lost if the add after it failed.
 static int tokenSet(const char *service, const char *account, const void *data, int length) {
-	tokenDelete(service, account);
 	CFMutableDictionaryRef q = tokenQuery(service, account);
 	CFDataRef d = CFDataCreate(NULL, data, length);
-	CFDictionarySetValue(q, kSecValueData, d);
-	OSStatus st = SecItemAdd(q, NULL);
+	CFMutableDictionaryRef change = CFDictionaryCreateMutable(NULL, 0,
+		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(change, kSecValueData, d);
+	OSStatus st = SecItemUpdate(q, change);
+	if (st == errSecItemNotFound) {
+		CFDictionarySetValue(q, kSecValueData, d);
+		st = SecItemAdd(q, NULL);
+	}
+	CFRelease(change);
 	CFRelease(d);
 	CFRelease(q);
 	return (int)st;

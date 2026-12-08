@@ -983,3 +983,12 @@ func TestWithStyleTakesOnlyAnOfferedStyle(t *testing.T) {
 		t.Errorf("choosing the proposed style changed the offer: %v", same.Styles())
 	}
 }
+
+// Discogs can list a style twice. A repeat would be offered twice, and the
+// app's style button, which moves to the next one by name, would stick on it.
+func TestSpecificStylesDropsRepeats(t *testing.T) {
+	got := specificStyles([]string{"House", " Deep House", "House", GenericGenres[0], "Deep House "})
+	if want := []string{"House", "Deep House"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("specificStyles = %q, want %q", got, want)
+	}
+}

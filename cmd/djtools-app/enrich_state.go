@@ -52,27 +52,37 @@ func (s *enrichState) busy() bool {
 	return s.phase == enrichLooking || s.phase == enrichWriting
 }
 
-// inputsChanged discards the list: it was made for other inputs.
+// inputsChanged discards the list: it was made for other inputs. A token
+// that was rejected stays rejected: the inputs have nothing to do with it.
 func (s *enrichState) inputsChanged() {
 	if s.busy() {
 		return
 	}
-	*s = enrichState{}
+	*s = enrichState{tokenRejected: s.tokenRejected}
 }
 
 func (s *enrichState) fail(err error) {
 	if s.busy() {
 		return
 	}
-	*s = enrichState{phase: enrichError, err: err}
+	*s = enrichState{phase: enrichError, err: err, tokenRejected: s.tokenRejected}
+}
+
+// tokenReplaced records that the token in use is another one, or none: what
+// Discogs said of the old one no longer holds.
+func (s *enrichState) tokenReplaced() {
+	if s.busy() || !s.tokenRejected {
+		return
+	}
+	*s = enrichState{}
 }
 
 func (s *enrichState) canLookup(hasToken, anyField bool) bool {
-	return !s.busy() && s.phase != enrichConfirming && hasToken && anyField
+	return !s.busy() && s.phase != enrichConfirming && hasToken && anyField && !s.tokenRejected
 }
 
 func (s *enrichState) startLookup() bool {
-	if s.busy() || s.phase == enrichConfirming {
+	if s.busy() || s.phase == enrichConfirming || s.tokenRejected {
 		return false
 	}
 	*s = enrichState{phase: enrichLooking}
@@ -101,20 +111,34 @@ func (s *enrichState) lookupDone(res *enrich.LookupResult, err error) {
 	*s = enrichState{phase: enrichLooked, rows: rows, plan: res.Plan, note: lookupNote(res, err)}
 }
 
-// lookupNote puts into words what came with the plan.
+// What the screen says of lookups that stopped before the last track.
+const (
+	noteStopped   = "Stopped. The lookups so far are saved."
+	noteThrottled = "Discogs is rate-limiting. Try again later; the lookups so far are saved."
+)
+
+// What the screen says of a finished write, besides the counts.
+const (
+	msgReloadTags   = "Reload the tags in rekordbox to see them."
+	msgWriteStopped = "Stopped before the last file."
+	msgWriteFailed  = "failed"
+)
+
+// lookupNote puts into words what came with the plan. An error may quote
+// what a server answered, so it is cleaned like everything else shown.
 func lookupNote(res *enrich.LookupResult, err error) string {
 	var notes []string
 	switch {
 	case err == nil:
 	case errors.Is(err, context.Canceled):
-		notes = append(notes, "Stopped. The lookups so far are saved.")
+		notes = append(notes, noteStopped)
 	case errors.Is(err, enrich.ErrThrottled):
-		notes = append(notes, "Discogs is rate-limiting. Try again later; the lookups so far are saved.")
+		notes = append(notes, noteThrottled)
 	default:
-		notes = append(notes, fmt.Sprintf("Stopped: %v.", err))
+		notes = append(notes, fmt.Sprintf("Stopped: %s.", enrich.Printable(err.Error())))
 	}
 	if res.CacheErr != nil {
-		notes = append(notes, fmt.Sprintf("The lookups could not be saved: %v.", res.CacheErr))
+		notes = append(notes, fmt.Sprintf("The lookups could not be saved: %s.", enrich.Printable(res.CacheErr.Error())))
 	}
 	if res.NoneUnderMusic {
 		n := fmt.Sprintf("None of the library's tracks is under %s.", enrich.Printable(res.MusicDir))
@@ -243,16 +267,16 @@ func (s *enrichState) writePanicked(err error) {
 // writeSummary puts a finished write into words; ok is false when a file
 // failed or the run was stopped, so the screen shows it as an error.
 func writeSummary(res *enrich.ApplyResult, stopped bool) (msg string, ok bool) {
-	msg = fmt.Sprintf("Wrote tags to %d files. Reload the tags in rekordbox to see them.", res.Written)
+	msg = fmt.Sprintf("Wrote tags to %d files. %s", res.Written, msgReloadTags)
 	if stopped {
-		msg += " Stopped before the last file."
+		msg += " " + msgWriteStopped
 	}
 	if len(res.Failures) > 0 {
 		var fails []string
 		for _, f := range res.Failures {
 			fails = append(fails, enrich.Printable(filepath.Base(f.Name))+": "+enrich.Printable(f.Reason))
 		}
-		msg += fmt.Sprintf(" %d failed: %s", len(res.Failures), strings.Join(fails, "; "))
+		msg += fmt.Sprintf(" %d %s: %s", len(res.Failures), msgWriteFailed, strings.Join(fails, "; "))
 	}
 	return msg, !stopped && len(res.Failures) == 0
 }

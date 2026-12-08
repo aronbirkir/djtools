@@ -58,6 +58,10 @@ type enrichView struct {
 	saveTokenBtn, removeTokenBtn widget.Clickable
 	// tokenMsg is what the last save or removal has to say; never the token.
 	tokenMsg string
+	// tokenLoaded says the token has been asked for, which happens when the
+	// screen is first shown; tokenBusy that the store is being read or
+	// written, off the UI goroutine, since the Keychain may ask the user.
+	tokenLoaded, tokenBusy bool
 
 	// usedXML and usedMusic are the paths the list was made for.
 	usedXML, usedMusic string
@@ -87,23 +91,30 @@ func newEnrichView(w *app.Window, cfg Config, home string, save func(), paths fu
 		store:   store,
 		folder:  widget.Editor{SingleLine: true, Submit: true},
 		limit:   widget.Editor{SingleLine: true, Submit: true},
-		tokenEd: widget.Editor{SingleLine: true, Submit: true, Mask: '•'},
+		tokenEd: newTokenEditor(),
 		list:    widget.List{List: layout.List{Axis: layout.Vertical}},
 		done:    make(chan func(), 4),
 	}
 	v.folder.SetText(cfg.EnrichFolder)
 	v.limit.SetText(cfg.EnrichLimit)
 	v.fieldGenre.Value, v.fieldLabel.Value, v.fieldYear.Value = cfg.EnrichGenre, cfg.EnrichLabel, cfg.EnrichYear
-	v.loadToken()
 	return v
 }
 
+// newTokenEditor is an empty field for a pasted token, which shows dots.
+func newTokenEditor() widget.Editor {
+	return widget.Editor{SingleLine: true, Submit: true, Mask: '•'}
+}
+
 // loadToken finds the token off the UI goroutine: the Keychain may put up a
-// dialog of its own before it answers.
+// dialog of its own before it answers. It is called when the screen is first
+// shown, not when the app starts, so that nobody is asked who never opens it.
 func (v *enrichView) loadToken() {
+	v.tokenBusy = true
 	go func() {
 		token, fromEnv, err := discogsToken(os.Getenv, v.store)
 		v.done <- func() {
+			v.tokenBusy = false
 			v.token, v.tokenFromEnv = token, fromEnv
 			if err != nil {
 				v.tokenMsg = err.Error()
@@ -114,35 +125,55 @@ func (v *enrichView) loadToken() {
 }
 
 // saveToken stores what was pasted and uses it from now on. The field is
-// cleared whether or not it worked.
+// replaced whether or not it works: emptying it would leave the token in
+// its undo history, from where it could be brought back and copied.
 func (v *enrichView) saveToken() {
 	token, err := cleanToken(v.tokenEd.Text())
-	v.tokenEd.SetText("")
+	v.tokenEd = newTokenEditor()
 	if err != nil {
 		v.tokenMsg = err.Error()
 		return
 	}
-	if err := v.store.Set(token); err != nil {
+	v.tokenBusy = true
+	go func() {
+		err := v.store.Set(token)
+		v.done <- func() { v.tokenSaved(token, err) }
+		v.window.Invalidate()
+	}()
+}
+
+// tokenSaved takes the store's answer to a save. A token that could not be
+// stored is not used: the one in use, if any, stays.
+func (v *enrichView) tokenSaved(token string, err error) {
+	v.tokenBusy = false
+	if err != nil {
 		v.tokenMsg = err.Error()
 		return
 	}
 	v.token, v.tokenFromEnv, v.tokenMsg = token, false, ""
-	if v.state.tokenRejected {
-		v.state.inputsChanged()
-		v.resetRows()
-	}
+	v.state.tokenReplaced()
+	v.resetRows()
 }
 
 func (v *enrichView) removeToken() {
-	if err := v.store.Delete(); err != nil {
+	v.tokenBusy = true
+	go func() {
+		err := v.store.Delete()
+		v.done <- func() { v.tokenRemoved(err) }
+		v.window.Invalidate()
+	}()
+}
+
+// tokenRemoved takes the store's answer to a removal.
+func (v *enrichView) tokenRemoved(err error) {
+	v.tokenBusy = false
+	if err != nil {
 		v.tokenMsg = err.Error()
 		return
 	}
 	v.token, v.tokenMsg = "", ""
-	if v.state.tokenRejected {
-		v.state.inputsChanged()
-		v.resetRows()
-	}
+	v.state.tokenReplaced()
+	v.resetRows()
 }
 
 func (v *enrichView) fillConfig(cfg *Config) {
@@ -190,6 +221,10 @@ func (v *enrichView) changed() {
 
 func (v *enrichView) update(gtx C) {
 	v.drain()
+	if !v.tokenLoaded {
+		v.tokenLoaded = true
+		v.loadToken()
+	}
 
 	// The list was made for the paths the Prune screen had then.
 	if xml, music := v.paths(); v.state.plan != nil && !v.state.busy() && (xml != v.usedXML || music != v.usedMusic) {
@@ -221,19 +256,21 @@ func (v *enrichView) update(gtx C) {
 		if v.browseBtn.Clicked(gtx) && !v.browsing {
 			v.browse()
 		}
+	}
+	if !v.state.busy() && !v.tokenBusy {
 		for {
 			ev, ok := v.tokenEd.Update(gtx)
 			if !ok {
 				break
 			}
-			if _, ok := ev.(widget.SubmitEvent); ok {
+			if _, ok := ev.(widget.SubmitEvent); ok && !v.tokenBusy {
 				v.saveToken()
 			}
 		}
-		if v.saveTokenBtn.Clicked(gtx) {
+		if v.saveTokenBtn.Clicked(gtx) && !v.tokenBusy {
 			v.saveToken()
 		}
-		if v.removeTokenBtn.Clicked(gtx) && !v.tokenFromEnv {
+		if v.removeTokenBtn.Clicked(gtx) && !v.tokenBusy && !v.tokenFromEnv {
 			v.removeToken()
 		}
 	}
@@ -251,7 +288,12 @@ func (v *enrichView) update(gtx C) {
 		}
 	}
 	if v.state.phase == enrichLooked && len(v.ticks) == len(v.state.rows) {
-		for i := range v.ticks {
+		// Only the rows on screen can have been clicked; a widget that is
+		// not laid out gets no events, and asking thousands each frame is
+		// work for nothing.
+		first := v.list.Position.First
+		last := min(first+v.list.Position.Count+1, len(v.ticks))
+		for i := first; i < last; i++ {
 			if v.ticks[i].Update(gtx) {
 				v.state.setTicked(i, v.ticks[i].Value)
 				v.ticks[i].Value = v.state.rows[i].ticked
@@ -425,13 +467,19 @@ func (v *enrichView) status() (string, color.NRGBA) {
 		return "Reading the library…", pal.Muted
 	case enrichWriting:
 		return fmt.Sprintf("Writing tags: %d of %d…", v.written.Load(), v.writeTotal), pal.Muted
-	case enrichError:
-		if s.tokenRejected {
-			if v.tokenFromEnv {
-				return "Discogs rejected the token in " + enrich.TokenEnv + ".", pal.Error
-			}
-			return "Discogs rejected the token. Paste a new one above, or remove it.", pal.Error
+	}
+	// What the store said of a save or a removal comes first: it is the
+	// answer to what was just done, also while a rejection is showing.
+	if v.tokenMsg != "" {
+		return v.tokenMsg, pal.Error
+	}
+	if s.tokenRejected {
+		if v.tokenFromEnv {
+			return "Discogs rejected the token in " + enrich.TokenEnv + ".", pal.Error
 		}
+		return "Discogs rejected the token. Paste a new one above, or remove it.", pal.Error
+	}
+	if s.phase == enrichError {
 		return enrich.Printable(s.err.Error()), pal.Error
 	}
 	if w := s.lastWrite; w != nil {
@@ -441,8 +489,8 @@ func (v *enrichView) status() (string, color.NRGBA) {
 		}
 		return msg, pal.Error
 	}
-	if v.tokenMsg != "" {
-		return v.tokenMsg, pal.Error
+	if v.tokenBusy {
+		return "", pal.Muted
 	}
 	if v.token == "" {
 		return "A Discogs token is needed. Create one at discogs.com/settings/developers and paste it above.", pal.Muted

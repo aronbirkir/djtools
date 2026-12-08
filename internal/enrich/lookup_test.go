@@ -93,6 +93,34 @@ func TestLookupWithPassesOnARejectedToken(t *testing.T) {
 	}
 }
 
+func TestAStoppedLookupStillSavesItsCache(t *testing.T) {
+	c, src := newCollection(t)
+	sel, err := SelectFrom(c.xml, c.music, "", AllFields())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := cachePath("", c.xml)
+	cache, err := LoadCache(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stopped during the first lookup, which is answered and so cached; the
+	// second track is never asked for.
+	ctx, cancel := context.WithCancel(context.Background())
+	src.before = func(Query) { cancel() }
+	cached := &Cached{Inner: src, Cache: cache, SaveEvery: saveEvery}
+	res, err := lookupWith(ctx, sel, LookupOptions{Fields: AllFields()}, cached, cache, nil)
+	if !errors.Is(err, context.Canceled) || res == nil || res.Plan == nil || res.CacheErr != nil {
+		t.Fatalf("a stopped lookup gave %+v, %v", res, err)
+	}
+	if src.calls != 1 {
+		t.Fatalf("%d lookups before the stop, want 1", src.calls)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the cache was not saved: %v", err)
+	}
+}
+
 func TestLookupNeedsATokenAndAnExport(t *testing.T) {
 	c, _ := newCollection(t)
 	if _, err := Lookup(context.Background(), LookupOptions{XMLPath: c.xml, MusicDir: c.music, Fields: AllFields(), Token: "  "}, nil); !errors.Is(err, ErrNoToken) {

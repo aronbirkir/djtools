@@ -120,7 +120,7 @@ func (v *enrichView) layoutInputs(gtx C, th *material.Theme) D {
 // layoutToken says where the token comes from, and takes a new one when
 // there is none or Discogs rejected the one in use. The token is never drawn.
 func (v *enrichView) layoutToken(gtx C, th *material.Theme) D {
-	if v.state.busy() {
+	if v.state.busy() || v.tokenBusy {
 		gtx = gtx.Disabled()
 	}
 	switch {
@@ -237,8 +237,13 @@ func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx C) D {
 						gtx.Constraints.Min.X, gtx.Constraints.Max.X = tickWidth, tickWidth
-						if !live {
+						if r.blocked != "" {
 							return D{Size: image.Pt(tickWidth, 0)}
+						}
+						// Behind the dialog and while writing the tick
+						// stays in view, but cannot be changed.
+						if !live {
+							gtx = gtx.Disabled()
 						}
 						return material.CheckBox(th, &v.ticks[i], "").Layout(gtx)
 					}),

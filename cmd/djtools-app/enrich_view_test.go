@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"image"
 	"strings"
 	"testing"
@@ -66,7 +68,7 @@ func TestEnrichScreenDrawsInEveryPhase(t *testing.T) {
 	v.state.writeDone(res, map[string]bool{pathStrong: true}, false)
 	v.resetRows()
 	draw(v)
-	if msg, c := v.status(); !strings.Contains(msg, "rekordbox") || c != pal.Success {
+	if msg, c := v.status(); !strings.Contains(msg, msgReloadTags) || c != pal.Success {
 		t.Errorf("after a clean write the status is %q in %v", msg, c)
 	}
 
@@ -78,23 +80,66 @@ func TestEnrichScreenDrawsInEveryPhase(t *testing.T) {
 	}
 }
 
-// TestEnrichStatusNeverShowsTheToken covers every status line the screen can
-// show with a token in use.
-func TestEnrichStatusNeverShowsTheToken(t *testing.T) {
+// A save that fails must say so, also when the screen is showing that
+// Discogs rejected the token: that is when a new one is pasted.
+func TestAFailedTokenSaveIsShownAndKeepsTheOldToken(t *testing.T) {
+	const old, pasted = "old-token", "new-token"
+	v := testEnrichView()
+	v.token = old
+	v.state.lookupDone(&enrich.LookupResult{}, enrich.ErrUnauthorized)
+	boom := errors.New("the keychain is locked")
+	v.tokenSaved(pasted, boom)
+	if msg, c := v.status(); !strings.Contains(msg, boom.Error()) || c != pal.Error {
+		t.Errorf("status after a failed save = %q", msg)
+	}
+	if v.token != old || !v.state.tokenRejected {
+		t.Errorf("a failed save changed the token in use, or cleared the rejection")
+	}
+	v.tokenSaved(pasted, nil)
+	if v.token != pasted || v.tokenFromEnv || v.tokenMsg != "" || v.state.tokenRejected {
+		t.Errorf("after a save: from env %v, message %q, rejected %v", v.tokenFromEnv, v.tokenMsg, v.state.tokenRejected)
+	}
+	v.tokenRemoved(boom)
+	if v.token != pasted || v.tokenMsg != boom.Error() {
+		t.Errorf("a failed removal dropped the token or said nothing: %q", v.tokenMsg)
+	}
+	v.tokenRemoved(nil)
+	if v.token != "" || v.tokenMsg != "" {
+		t.Errorf("after a removal the token is still in use, or a message is left: %q", v.tokenMsg)
+	}
+}
+
+// What was pasted must not stay in the field, nor in its undo history: the
+// field is replaced by a new one, not emptied.
+func TestSaveTokenLeavesNothingInTheField(t *testing.T) {
+	v := testEnrichView()
+	v.tokenEd = newTokenEditor()
+	before := &v.tokenEd
+	v.tokenEd.SetText("two words")
+	typed := v.tokenEd.Len()
+	v.saveToken() // not a token: refused before anything is stored
+	if v.tokenEd.Text() != "" || v.tokenMsg == "" || before.Len() == typed {
+		t.Errorf("after a refused paste the field holds %d characters, message %q", v.tokenEd.Len(), v.tokenMsg)
+	}
+	if v.tokenEd.Mask == 0 {
+		t.Error("the new field does not hide what is typed")
+	}
+	if v.store.(*memoryStore).token != "" {
+		t.Error("a refused paste was stored")
+	}
+}
+
+func TestTheTokenIsNotInTheSavedSettings(t *testing.T) {
 	const token = "s3cr3t-token-value"
 	v := testEnrichView()
 	v.token = token
-	check := func(when string) {
-		t.Helper()
-		if msg, _ := v.status(); strings.Contains(msg, token) {
-			t.Errorf("%s: the status shows the token: %q", when, msg)
-		}
+	var cfg Config
+	v.fillConfig(&cfg)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	check("idle")
-	v.state.startLookup()
-	check("looking up")
-	v.state.lookupDone(&enrich.LookupResult{}, enrich.ErrUnauthorized)
-	check("rejected")
-	v.state.lookupDone(lookedResult(), nil)
-	check("looked up")
+	if strings.Contains(string(data), token) {
+		t.Errorf("the settings hold the token: %s", data)
+	}
 }
