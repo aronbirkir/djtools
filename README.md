@@ -7,13 +7,13 @@ code.
 ```
 dj prune       remove files from the music folder that are no longer in the rekordbox library
 dj rename      rename MP3 files from their ID3 tags
+dj enrich      fill missing or generic genre, missing label and year from Discogs
 ```
 
 Planned:
 
 ```
 dj playlist    generate playlists from criteria (genre, BPM, key, energy)
-dj enrich      fill missing tags, replace generic genres with specific ones
 ```
 
 No tool in this repo ever writes to `rekordbox.xml`. The XML is read-only input; problems
@@ -152,6 +152,190 @@ renames failed.
 Renaming files that rekordbox already knows makes them show as missing in rekordbox,
 and the next `dj prune` will treat the renamed files as orphans. Relocate them in
 rekordbox and re-export before pruning.
+
+## dj enrich
+
+Fills in the genre, label and year of the MP3 files of the tracks in `rekordbox.xml`,
+from Discogs: a genre that is empty or generic (`Dance`, `Other`, `Music`) is replaced
+by the first Discogs style of the release (`Deep House`), and a missing label or year
+is filled in. It writes ID3 tags to the MP3 files and nothing else.
+
+What it never does:
+
+- It never writes `rekordbox.xml`. After a run, **reload the tags of the changed tracks
+  in rekordbox** to see the new values there.
+- It never touches key or BPM, or any tag other than genre, label and year. Every
+  other frame of the tag, artwork included, is copied byte for byte.
+- It never replaces a specific genre, or a label or year that is there, whether the
+  value is in the file or only in the rekordbox library.
+- It never writes a tag without showing first what it will write, and it never writes
+  a medium match that has not been through the review file.
+
+Lookups need a free personal Discogs token (discogs.com/settings/developers) in the
+environment variable `DISCOGS_TOKEN`. It is read from the environment only, and never
+printed or stored. Applying a filled-in review file looks nothing up and needs no
+token.
+
+### The recommended sequence
+
+```sh
+cd /path/to/collection
+export DISCOGS_TOKEN=...                                  # never commit this
+
+# 1. A small dry run: 50 tracks, genres only. No tag and no review file is
+#    written; the lookups are saved in the cache next to the XML.
+dj enrich --dry-run --fields genre --limit 50
+
+# 2. Read the table: the matches, and the files under WOULD NOT BE WRITTEN.
+
+# 3. The real run. The medium matches go to review.csv; the strong ones are
+#    written after you answer the prompt.
+dj enrich --fields genre --limit 50 --review review.csv
+
+# 4. Open review.csv in a spreadsheet. Put "accept" (or "skip") in the decision
+#    column. A new_ value may be changed, or blanked to leave that field alone.
+#    Save it as CSV.
+
+# 5. See what the filled-in file would write, then write it.
+dj enrich --fields genre --dry-run --review review.csv
+dj enrich --fields genre --review review.csv
+```
+
+Then widen it: drop `--limit`, then drop `--fields genre` for labels and years. Use a
+new review file name for each round.
+
+A dry run writes no tag and no review file. It does write the lookup cache
+(`enrich-cache.json` next to the XML, or where `--cache` says), and for a moment a
+small file beside it to check the folder can be written to. Applying a review file,
+dry run or not, writes neither.
+
+Do not type ahead while the lookups run. On macOS and Linux what was typed at the
+terminal before a question is thrown away, so it cannot answer the question; elsewhere
+it is not, and input piped in is always read as it is. An answer counts only once
+Enter ends it.
+
+Matches come in three bands. **Strong** ones are written after one confirmation
+(`Write tags to N files? [y/N]`; anything but `y` or `yes` writes nothing). **Medium**
+ones are only ever written from a review file. That includes every track that was
+found only on an album or a compilation, and every genre borrowed from another
+release, however well they score. **Weak** ones are skipped and listed with the
+reason.
+
+### The review file
+
+`--review <file>` does one of two things, by whether the file exists:
+
+- **It does not exist:** the run looks tracks up as usual, writes the medium matches to
+  the file before it asks anything, and then offers to write the strong ones. A file
+  that is there is never written over.
+- **It exists:** nothing is looked up. The rows marked `accept` are checked again
+  against the files and the rekordbox library as they are now, shown as a table of
+  current value → new value, and written after a confirmation.
+
+A row whose `new_` values are not the ones that were proposed is marked `EDITED` in
+that table, with the proposal beside the value, and one whose genre is none of the
+styles the release offered is marked `!! GENRE NOT ON OFFER`. When there is such a
+row the question is not a yes-or-no one: you type the number of edited rows (the
+question says which number) to write, and anything else, `y` included, writes
+nothing. `--yes` does not answer it. A column that moved in the spreadsheet shows up
+as edited rows, so read the table before answering.
+
+"Given a genre in rekordbox since" is judged from `rekordbox.xml`: export the
+collection again before applying a review file, or the check sees the library as it
+was at the last export.
+
+A medium match whose file is listed under `WOULD NOT BE WRITTEN` still goes to the
+review file, and the run says how many such rows there are. The row can be applied
+once the cause is fixed, as long as the file's content and modification time have not
+changed (making a read-only file writable changes neither).
+
+Once applied, a review file is used up: its rows describe the files as they were
+before, and applying it again writes nothing. It is never changed or removed. It holds
+the whole paths of your music, so keep it out of anything you share.
+
+### What is refused, and why that is safe
+
+A refusal costs one file its enrichment; a wrong write could cost the file. So
+anything uncertain is refused, the file is left exactly as it was, and the reason is
+listed. The dry run and the real run both show these under `WOULD NOT BE WRITTEN`
+before anything is asked:
+
+- a file that is read-only or locked, a symbolic link, or not an MP3 inside;
+- a tag the tool cannot be sure it reads the way other programs do: ID3v2.2,
+  unsynchronisation, an extended header, a tag that does not parse whole, frame sizes
+  that can be read two ways, flags on the frames it would replace;
+- a file that changed after it was looked up (rekordbox or anything else wrote to
+  it): run again;
+- a value that is not fit to write: control or invisible characters, a year that is
+  not four digits, a genre that a reader would take for a number.
+
+From a review file, a row is also not applied when its file is outside `--music` or
+no longer in the library, when the track has since been given a genre, label or year
+in rekordbox, when the row's `plan_` columns were changed, or when its decision is
+not one of `accept`, `yes`, `y`, `skip`, `no`, `n` or empty. Such rows are listed with
+their row number, and the other rows still go through.
+
+A file is written by making the new file beside the old one, checking it byte for
+byte, and renaming it over the old one, so a file is always either the old one or the
+new one, whole.
+
+Because the file is replaced, not edited in place, an enriched file does not keep:
+
+- its modification time and its creation time (on macOS every enriched file shows a
+  new creation date);
+- its extended attributes: Finder tags and comments, the "where from" of a download;
+- its owner and its access control list (the permission bits are kept);
+- its hard links: another name for the old file keeps the old content.
+
+Ctrl-C during the writing stops before the next file. It cannot interrupt the file in
+hand, and a second Ctrl-C does not kill the run there. So a write that hangs, on a
+network volume say, has to be ended with `kill`. That is safe: the music file is
+intact, and a file named `<name>.<number>.dj-enrich.tmp` may be left beside it, as
+after a power cut. Delete it; nothing looks for it.
+
+Ctrl-C during the lookups stops them and saves the cache. A second Ctrl-C then kills
+the run at once, and can lose the lookups since the last save, 25 at most.
+
+Windows is untested. The code builds there, and a write is expected to fail and
+leave the file as it was (the old file is still open when the new one is renamed
+over it, which Windows does not allow), with the failure listed. Nothing there throws
+away typed-ahead input either.
+
+### Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--xml` | `rekordbox.xml` | rekordbox XML export (read, never written) |
+| `--music` | `music` | music folder |
+| `--fields` | `genre,label,year` | the fields to work on; `--fields genre` for genres alone |
+| `--folder` | none | only tracks under this folder |
+| `--limit` | `0` | look at no more than this many tracks (0 = all; a negative number is an error) |
+| `--dry-run` | off | show what would be written; write no tag and no review file |
+| `--review` | none | review CSV: written when it does not exist, applied when it does |
+| `--yes` | off | skip the yes-or-no prompt (edited review rows are still asked about) |
+| `--musicbrainz` | off | also ask MusicBrainz when Discogs has no usable match |
+| `--cache` | `enrich-cache.json` next to the `--xml` file | lookup cache |
+| `--verbose` | off | a progress line for every track and every file |
+
+`--folder` and `--limit` choose the tracks to look up; a review file is applied whole.
+
+`--music` must name the music folder the way rekordbox does. Paths are compared as
+text, without regard to case, and links are not followed: if the folder is reached
+through a symbolic link and the XML has the real path, no track matches, and the run
+says so and names the real path.
+
+MusicBrainz is opt-in: its search supplies only a year, no genre and no label, and it
+is slow. Discogs alone is the default.
+
+Lookups are cached in `enrich-cache.json` next to the XML (or where `--cache` says),
+so a rerun asks Discogs only for the tracks it has not looked up yet, and a run
+stopped with one Ctrl-C keeps every lookup it made. The first full run is slow, because Discogs allows 60
+requests a minute and one track can take several.
+
+Exit codes: `0` success; `1` stopped (declined, Ctrl-C, usage error, missing token,
+unreadable XML or review file); `2` something did not go through (a lookup or a write
+failed, a strong match's file was refused, a marked review row could not be used, a
+medium match could not go in the review file, or a file was left beside it).
 
 ## Desktop app
 

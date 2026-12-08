@@ -13,6 +13,10 @@ build/
 *.local.xml
 /reports/
 
+# dj enrich lookup cache (written next to the rekordbox XML)
+enrich-cache.json
+enrich-cache.json.tmp
+
 # App build output
 dist/
 *.app/

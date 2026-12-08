@@ -58,13 +58,41 @@ def paths_from_report(path):
 
 
 def build_map(sources):
-    """filename -> set of original paths, plus a count of what each source gave."""
-    by_name = defaultdict(set)
+    """filename -> candidate paths, plus a count of what each source gave.
+
+    Sources are given in priority order. A saved prune report is a filesystem
+    walk, so it records where a file actually was; XML paths are what rekordbox
+    believes, which can be stale or refer to a folder the file has since left.
+    When a filename appears in more than one folder, the highest-priority source
+    that names exactly one folder wins, and only a genuine tie stays ambiguous.
+    """
+    per_source = []
     stats = []
     for label, paths in sources:
         stats.append((label, len(paths)))
+        m = defaultdict(set)
         for p in paths:
-            by_name[os.path.basename(p)].add(p)
+            m[os.path.basename(p)].add(p)
+        per_source.append(m)
+
+    names = set()
+    for m in per_source:
+        names |= m.keys()
+
+    by_name = {}
+    for name in names:
+        chosen = None
+        for m in per_source:
+            got = m.get(name)
+            if got and len(got) == 1:
+                chosen = got
+                break
+        if chosen is None:
+            union = set()
+            for m in per_source:
+                union |= m.get(name, set())
+            chosen = union
+        by_name[name] = chosen
     return by_name, stats
 
 
@@ -78,13 +106,18 @@ def main():
     ap.add_argument("--only", action="append", default=[],
                     help="restore only files whose original top-level folder matches "
                          "this (repeatable, case-insensitive substring)")
+    ap.add_argument("--only-re", action="append", default=[],
+                    help="restore only files whose original top-level folder matches "
+                         "this regex (repeatable). Use this rather than --only when a "
+                         "plain substring would over-match, e.g. --only-re '^A[0-9]{4}-'")
     ap.add_argument("--report", help="write the full resolution table to this file")
     args = ap.parse_args()
 
     by_name, stats = build_map([
+        # Priority order: a walk beats a belief.
+        ("saved prune report", paths_from_report("/tmp/prune-report.txt")),
         ("current export", paths_from_xml(os.path.join(DJ, "rekordbox.xml"))),
         ("rekordbox.old.xml", paths_from_xml(os.path.join(DJ, "rekordbox.old.xml"))),
-        ("saved prune report", paths_from_report("/tmp/prune-report.txt")),
     ])
 
     print("Original-path sources:")
@@ -110,6 +143,9 @@ def main():
             continue
 
         name = os.path.basename(src)
+        if name.startswith("."):
+            unknown.append((src, "dotfile; not part of the collection"))
+            continue
         candidates = by_name.get(name, set())
 
         if not candidates:
@@ -121,10 +157,11 @@ def main():
 
         dest = next(iter(candidates))
 
-        if args.only:
-            rel = os.path.relpath(dest, MUSIC)
-            top = rel.split(os.sep)[0]
-            if not any(o.lower() in top.lower() for o in args.only):
+        if args.only or args.only_re:
+            top = os.path.relpath(dest, MUSIC).split(os.sep)[0]
+            hit = any(o.lower() in top.lower() for o in args.only) or \
+                  any(re.search(r, top) for r in args.only_re)
+            if not hit:
                 filtered.append((src, dest))
                 continue
 
@@ -139,8 +176,8 @@ def main():
     print(f"  already present at origin:     {len(occupied)}  (skipped, nothing overwritten)")
     print(f"  ambiguous filename:            {len(ambiguous)}  (needs your choice)")
     print(f"  origin unknown:                {len(unknown)}")
-    if args.only:
-        print(f"  excluded by --only:            {len(filtered)}")
+    if args.only or args.only_re:
+        print(f"  excluded by the folder filter: {len(filtered)}")
     print()
 
     if resolved:

@@ -42,6 +42,7 @@ type Track struct {
 	Name       string `xml:"Name,attr"`
 	Artist     string `xml:"Artist,attr"`
 	Album      string `xml:"Album,attr"`
+	Label      string `xml:"Label,attr"`
 	Genre      string `xml:"Genre,attr"`
 	Location   string `xml:"Location,attr"`
 	AverageBpm string `xml:"AverageBpm,attr"`

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/aronbirkir/djtools/internal/enrich"
 	"github.com/aronbirkir/djtools/internal/prune"
 	"github.com/aronbirkir/djtools/internal/rename"
 )
@@ -18,6 +19,7 @@ usage: dj <command> [flags]
 commands:
   prune   move audio files that are no longer in the rekordbox library to the Trash
   rename  rename MP3 files from their ID3 tags
+  enrich  fill missing genre, label and year from Discogs (and optionally MusicBrainz)
 
 Run "dj <command> --help" for a command's flags.
 `)
@@ -33,6 +35,8 @@ func main() {
 		os.Exit(prune.Run(os.Args[2:], os.Stdout, os.Stderr, os.Stdin))
 	case "rename":
 		os.Exit(rename.Run(os.Args[2:], os.Stdout, os.Stderr, os.Stdin))
+	case "enrich":
+		os.Exit(enrich.Run(os.Args[2:], os.Stdout, os.Stderr, os.Stdin))
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 	default:
