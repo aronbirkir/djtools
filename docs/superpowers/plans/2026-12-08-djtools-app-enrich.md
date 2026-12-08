@@ -2591,3 +2591,22 @@ These need the user, with the real library and a real token:
 - The Keychain prompt on an ad hoc signed build: macOS ties access to the app's signature, so a rebuilt app may ask again.
 - The list with several hundred rows (limit 0).
 - The screen in the light and the dark theme.
+
+## As built (2026-12-08)
+
+- **Tasks 1 and 2 are one commit**, as are Tasks 5 and 6: the code of each pair
+  was written together. Build and tests passed at each commit.
+- **`noteNoneUnderMusic` stays**: `reviewRun` calls it too. It now ends in the new
+  `noteNoneUnder`, which `lookupRun` calls with the selection's counts.
+- **The Keychain C functions return `int`**, and two small C functions give the
+  values of `errSecSuccess` and `errSecItemNotFound`, so the Go side compares
+  plain ints instead of cgo's enum constants.
+- **`writeSummary` names a failed file by its base name**: `ApplyResult` holds
+  whole paths, which would crowd the status line.
+- **Removing a rejected token also clears the error**, as saving a new one does.
+- **A test was added that the plan does not have**:
+  `TestEnrichScreenDrawsInEveryPhase` lays the screen out without a window in
+  every phase, and `TestEnrichStatusNeverShowsTheToken` checks the status lines.
+- **Not done: the two "look at it" steps** (Task 5 step 8, Task 7 step 10). The
+  app was built and its screen drawn in tests, but it was not started and looked
+  at, and no Keychain item was saved, read or removed.

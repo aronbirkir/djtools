@@ -158,9 +158,12 @@ the Rename screen discards its preview.
 
 ## Unconfirmed
 
-- Which Keychain library to use. It must call the Security framework directly, not
-  the `security` command with the token as an argument. To settle in the plan,
-  after checking what the app's build already links against.
+- (Settled 2026-12-08: no library. The app already links macOS frameworks through
+  cgo for the Dock icon, so the token store calls the Security framework itself:
+  a generic password with the service name "djtools: Discogs token". It builds;
+  saving, reading and removing a real Keychain item has not been tried.)
+- Whether macOS asks again for access to the Keychain item after the app is
+  rebuilt: access is tied to the app's signature, and the build is signed ad hoc.
 - Whether the list stays responsive with several hundred rows (limit 0). The Prune
   list is the reference; to check when the list is built.
 - How the screen looks in the light and dark themes: checked by running the app,

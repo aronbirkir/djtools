@@ -351,6 +351,27 @@ as MP3 Renamer: pick a folder, adjust the pattern, check the preview (with a Ski
 tab listing what was left alone and why), and confirm. Its folder and pattern are
 remembered separately from the prune settings.
 
+The third tool, **Enrich**, is `dj enrich` with a window, without the review file.
+Press Look up, read the list, tick the tracks to write, and confirm:
+
+- **What it works on:** the export and the music folder set on the Rekordbox Prune
+  screen, an optional folder inside the music folder, and the fields ticked (genre
+  by default). "Stop at" counts tracks with an update proposed, as `--limit` does.
+- **The list:** strong matches start ticked, medium ones do not. A genre followed by
+  `▾` moves to the next style Discogs offered for that release when clicked; only
+  offered styles can be chosen. A row whose file would be refused says why and
+  cannot be ticked. The Not matched tab lists the skipped tracks and the failed
+  lookups with their reasons.
+- **Writing:** the ticked rows are written after a confirmation, through the same
+  write step and the same checks as the CLI. Written rows leave the list. rekordbox
+  is not changed: reload the tags there to see the new values.
+- **The token:** `DISCOGS_TOKEN` when the app is started with it set. Otherwise
+  paste the token once on the screen; it is kept in the macOS Keychain (the item
+  "djtools: Discogs token"), never in the config file. On other systems only the
+  variable works.
+- **The cache:** the app and `dj enrich` share `enrich-cache.json` next to the XML,
+  so a lookup done by one is not repeated by the other.
+
 ```sh
 make run      # run from source
 make macos    # dist/macos/djtools.app (universal)
