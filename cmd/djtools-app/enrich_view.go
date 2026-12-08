@@ -49,9 +49,15 @@ type enrichView struct {
 	styleBtns []widget.Clickable
 
 	// token is the Discogs token in use. It is never shown, logged or saved
-	// in the config file.
+	// in the config file: it comes from the environment or from store.
 	token        string
 	tokenFromEnv bool
+	store        tokenStore
+	// tokenEd takes a pasted token and is cleared as soon as it is read.
+	tokenEd                      widget.Editor
+	saveTokenBtn, removeTokenBtn widget.Clickable
+	// tokenMsg is what the last save or removal has to say; never the token.
+	tokenMsg string
 
 	// usedXML and usedMusic are the paths the list was made for.
 	usedXML, usedMusic string
@@ -72,23 +78,71 @@ type enrichView struct {
 	wg sync.WaitGroup
 }
 
-func newEnrichView(w *app.Window, cfg Config, home string, save func(), paths func() (string, string)) *enrichView {
+func newEnrichView(w *app.Window, cfg Config, home string, save func(), paths func() (string, string), store tokenStore) *enrichView {
 	v := &enrichView{
-		window: w,
-		home:   home,
-		save:   save,
-		paths:  paths,
-		folder: widget.Editor{SingleLine: true, Submit: true},
-		limit:  widget.Editor{SingleLine: true, Submit: true},
-		list:   widget.List{List: layout.List{Axis: layout.Vertical}},
-		done:   make(chan func(), 4),
+		window:  w,
+		home:    home,
+		save:    save,
+		paths:   paths,
+		store:   store,
+		folder:  widget.Editor{SingleLine: true, Submit: true},
+		limit:   widget.Editor{SingleLine: true, Submit: true},
+		tokenEd: widget.Editor{SingleLine: true, Submit: true, Mask: '•'},
+		list:    widget.List{List: layout.List{Axis: layout.Vertical}},
+		done:    make(chan func(), 4),
 	}
 	v.folder.SetText(cfg.EnrichFolder)
 	v.limit.SetText(cfg.EnrichLimit)
 	v.fieldGenre.Value, v.fieldLabel.Value, v.fieldYear.Value = cfg.EnrichGenre, cfg.EnrichLabel, cfg.EnrichYear
-	v.token = strings.TrimSpace(os.Getenv(enrich.TokenEnv))
-	v.tokenFromEnv = v.token != ""
+	v.loadToken()
 	return v
+}
+
+// loadToken finds the token off the UI goroutine: the Keychain may put up a
+// dialog of its own before it answers.
+func (v *enrichView) loadToken() {
+	go func() {
+		token, fromEnv, err := discogsToken(os.Getenv, v.store)
+		v.done <- func() {
+			v.token, v.tokenFromEnv = token, fromEnv
+			if err != nil {
+				v.tokenMsg = err.Error()
+			}
+		}
+		v.window.Invalidate()
+	}()
+}
+
+// saveToken stores what was pasted and uses it from now on. The field is
+// cleared whether or not it worked.
+func (v *enrichView) saveToken() {
+	token, err := cleanToken(v.tokenEd.Text())
+	v.tokenEd.SetText("")
+	if err != nil {
+		v.tokenMsg = err.Error()
+		return
+	}
+	if err := v.store.Set(token); err != nil {
+		v.tokenMsg = err.Error()
+		return
+	}
+	v.token, v.tokenFromEnv, v.tokenMsg = token, false, ""
+	if v.state.tokenRejected {
+		v.state.inputsChanged()
+		v.resetRows()
+	}
+}
+
+func (v *enrichView) removeToken() {
+	if err := v.store.Delete(); err != nil {
+		v.tokenMsg = err.Error()
+		return
+	}
+	v.token, v.tokenMsg = "", ""
+	if v.state.tokenRejected {
+		v.state.inputsChanged()
+		v.resetRows()
+	}
 }
 
 func (v *enrichView) fillConfig(cfg *Config) {
@@ -166,6 +220,21 @@ func (v *enrichView) update(gtx C) {
 		}
 		if v.browseBtn.Clicked(gtx) && !v.browsing {
 			v.browse()
+		}
+		for {
+			ev, ok := v.tokenEd.Update(gtx)
+			if !ok {
+				break
+			}
+			if _, ok := ev.(widget.SubmitEvent); ok {
+				v.saveToken()
+			}
+		}
+		if v.saveTokenBtn.Clicked(gtx) {
+			v.saveToken()
+		}
+		if v.removeTokenBtn.Clicked(gtx) && !v.tokenFromEnv {
+			v.removeToken()
 		}
 	}
 	if v.lookBtn.Clicked(gtx) {
@@ -358,7 +427,10 @@ func (v *enrichView) status() (string, color.NRGBA) {
 		return fmt.Sprintf("Writing tags: %d of %d…", v.written.Load(), v.writeTotal), pal.Muted
 	case enrichError:
 		if s.tokenRejected {
-			return "Discogs rejected the token.", pal.Error
+			if v.tokenFromEnv {
+				return "Discogs rejected the token in " + enrich.TokenEnv + ".", pal.Error
+			}
+			return "Discogs rejected the token. Paste a new one above, or remove it.", pal.Error
 		}
 		return enrich.Printable(s.err.Error()), pal.Error
 	}
@@ -369,8 +441,11 @@ func (v *enrichView) status() (string, color.NRGBA) {
 		}
 		return msg, pal.Error
 	}
+	if v.tokenMsg != "" {
+		return v.tokenMsg, pal.Error
+	}
 	if v.token == "" {
-		return "A Discogs token is needed: set " + enrich.TokenEnv + " and start the app again.", pal.Muted
+		return "A Discogs token is needed. Create one at discogs.com/settings/developers and paste it above.", pal.Muted
 	}
 	p := s.plan
 	if p == nil {

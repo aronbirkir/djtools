@@ -111,8 +111,39 @@ func (v *enrichView) layoutInputs(gtx C, th *material.Theme) D {
 					layout.Rigid(label(th, "updates", pal.Muted)),
 				)
 			}),
+			vspace(12),
+			layout.Rigid(func(gtx C) D { return v.layoutToken(gtx, th) }),
 		)
 	})
+}
+
+// layoutToken says where the token comes from, and takes a new one when
+// there is none or Discogs rejected the one in use. The token is never drawn.
+func (v *enrichView) layoutToken(gtx C, th *material.Theme) D {
+	if v.state.busy() {
+		gtx = gtx.Disabled()
+	}
+	switch {
+	case v.tokenFromEnv:
+		return label(th, "Discogs token: from "+enrich.TokenEnv+".", pal.Muted)(gtx)
+	case v.token != "" && !v.state.tokenRejected:
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(label(th, "Discogs token: saved in the Keychain.", pal.Muted)),
+			hspace(10),
+			layout.Rigid(button(th, &v.removeTokenBtn, "Remove", false)),
+		)
+	}
+	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, func(gtx C) D { return input(gtx, th, &v.tokenEd, "Paste your Discogs token") }),
+		hspace(8),
+		layout.Rigid(button(th, &v.saveTokenBtn, "Save token", false)),
+		layout.Rigid(func(gtx C) D {
+			if v.token == "" {
+				return D{}
+			}
+			return layout.Inset{Left: 8}.Layout(gtx, button(th, &v.removeTokenBtn, "Remove", false))
+		}),
+	)
 }
 
 func (v *enrichView) layoutResults(gtx C, th *material.Theme) D {
