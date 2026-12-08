@@ -952,3 +952,34 @@ func TestBuildWorksOnlyOnTheChosenFields(t *testing.T) {
 		t.Errorf("label only, label present: unchanged %d, %d lookups", p.Unchanged, src.calls)
 	}
 }
+
+func TestStylesListsTheProposedStyleFirst(t *testing.T) {
+	e := Entry{New: Fields{Genre: "House"}, OtherStyles: []string{"Deep House", "Tech House"}}
+	if got, want := e.Styles(), []string{"House", "Deep House", "Tech House"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Styles() = %v, want %v", got, want)
+	}
+	if got := (Entry{New: Fields{Label: "L"}}).Styles(); got != nil {
+		t.Errorf("an entry with no genre has styles %v", got)
+	}
+}
+
+func TestWithStyleTakesOnlyAnOfferedStyle(t *testing.T) {
+	e := Entry{New: Fields{Genre: "House", Year: "2015"}, OtherStyles: []string{"Deep House", "Tech House"}}
+	got, ok := e.WithStyle("Deep House")
+	if !ok || got.New.Genre != "Deep House" || got.New.Year != e.New.Year {
+		t.Fatalf("WithStyle = %+v, %v", got.New, ok)
+	}
+	// The offer stays whole, turned so the one chosen is first.
+	if want := []string{"Deep House", "Tech House", "House"}; !reflect.DeepEqual(got.Styles(), want) {
+		t.Errorf("after the choice Styles() = %v, want %v", got.Styles(), want)
+	}
+	if e.New.Genre != "House" || len(e.OtherStyles) != 2 || e.OtherStyles[0] != "Deep House" {
+		t.Errorf("WithStyle changed the entry it was called on: %+v %v", e.New, e.OtherStyles)
+	}
+	if _, ok := e.WithStyle("Polka"); ok {
+		t.Error("a style that was not offered was taken")
+	}
+	if same, ok := e.WithStyle("House"); !ok || !reflect.DeepEqual(same.Styles(), e.Styles()) {
+		t.Errorf("choosing the proposed style changed the offer: %v", same.Styles())
+	}
+}

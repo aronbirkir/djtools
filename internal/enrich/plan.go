@@ -112,6 +112,36 @@ type Entry struct {
 	OtherStyles []string
 }
 
+// Styles is the genre proposed for e followed by the other styles its release
+// offered: what the genre may be changed to. Nil when no genre is proposed.
+func (e Entry) Styles() []string {
+	if e.New.Genre == "" {
+		return nil
+	}
+	return append([]string{e.New.Genre}, e.OtherStyles...)
+}
+
+// WithStyle is e with style as its proposed genre, when style is one of
+// Styles; otherwise e as it is and false. The offer stays whole: it is turned
+// so that style comes first, so choosing OtherStyles[0] again and again goes
+// through every style and back to the first. e itself is not changed.
+func (e Entry) WithStyle(style string) (Entry, bool) {
+	styles := e.Styles()
+	for i, s := range styles {
+		if s != style {
+			continue
+		}
+		turned := append(append([]string{}, styles[i:]...), styles[:i]...)
+		e.New.Genre = turned[0]
+		e.OtherStyles = nil
+		if len(turned) > 1 {
+			e.OtherStyles = turned[1:]
+		}
+		return e, true
+	}
+	return e, false
+}
+
 // Plan is everything one run would do, worked out before any file is touched.
 type Plan struct {
 	Entries   []Entry // sorted by Path
