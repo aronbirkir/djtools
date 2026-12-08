@@ -1,0 +1,289 @@
+package main
+
+import (
+	"fmt"
+	"image"
+
+	"gioui.org/font"
+	"gioui.org/layout"
+	"gioui.org/unit"
+	"gioui.org/widget/material"
+
+	"github.com/aronbirkir/djtools/internal/enrich"
+)
+
+func (v *enrichView) Layout(gtx C, th *material.Theme) D {
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx C) D {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					l := material.H5(th, "Enrich")
+					l.Font.Weight = font.Bold
+					return l.Layout(gtx)
+				}),
+				vspace(2),
+				layout.Rigid(label(th, "Fill in a missing or generic genre, label and year from Discogs. Tags are written to the MP3 files, never to rekordbox.", pal.Muted)),
+			)
+		}),
+		vspace(18),
+		layout.Rigid(func(gtx C) D { return v.layoutInputs(gtx, th) }),
+		vspace(16),
+		layout.Flexed(1, func(gtx C) D { return v.layoutResults(gtx, th) }),
+		layout.Rigid(func(gtx C) D {
+			msg, c := v.status()
+			if msg == "" {
+				return D{}
+			}
+			return layout.Inset{Top: 10}.Layout(gtx, func(gtx C) D {
+				l := material.Body2(th, msg)
+				l.Color = c
+				l.MaxLines = 3
+				return l.Layout(gtx)
+			})
+		}),
+	)
+}
+
+func (v *enrichView) layoutInputs(gtx C, th *material.Theme) D {
+	busy := v.state.busy()
+	return card(gtx, func(gtx C) D {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				xml, music := v.paths()
+				l := material.Caption(th, fmt.Sprintf("Library: %s   ·   Music: %s   ·   set on the Rekordbox Prune screen",
+					enrich.Printable(xml), enrich.Printable(music)))
+				l.Color = pal.Muted
+				l.MaxLines = 2
+				return l.Layout(gtx)
+			}),
+			vspace(12),
+			layout.Rigid(fieldLabel(th, "Only this folder (optional)")),
+			vspace(6),
+			layout.Rigid(func(gtx C) D {
+				// The Look up button stays live while looking up: it is Stop then.
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, func(gtx C) D {
+						if busy {
+							gtx = gtx.Disabled()
+						}
+						return input(gtx, th, &v.folder, "the whole music folder")
+					}),
+					hspace(8),
+					layout.Rigid(func(gtx C) D {
+						if busy || v.browsing {
+							gtx = gtx.Disabled()
+						}
+						return button(th, &v.browseBtn, "Browse…", false)(gtx)
+					}),
+					hspace(8),
+					layout.Rigid(func(gtx C) D {
+						text := "Look up"
+						switch {
+						case v.state.phase == enrichLooking:
+							text = "Stop"
+						case !v.canLookup():
+							gtx = gtx.Disabled()
+						}
+						return button(th, &v.lookBtn, text, true)(gtx)
+					}),
+				)
+			}),
+			vspace(12),
+			layout.Rigid(func(gtx C) D {
+				if busy {
+					gtx = gtx.Disabled()
+				}
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(material.CheckBox(th, &v.fieldGenre, "Genre").Layout),
+					hspace(14),
+					layout.Rigid(material.CheckBox(th, &v.fieldLabel, "Label").Layout),
+					hspace(14),
+					layout.Rigid(material.CheckBox(th, &v.fieldYear, "Year").Layout),
+					hspace(24),
+					layout.Rigid(label(th, "Stop at", pal.Muted)),
+					hspace(8),
+					layout.Rigid(func(gtx C) D {
+						w := gtx.Dp(unit.Dp(90))
+						gtx.Constraints.Min.X, gtx.Constraints.Max.X = w, w
+						return input(gtx, th, &v.limit, "no limit")
+					}),
+					hspace(8),
+					layout.Rigid(label(th, "updates", pal.Muted)),
+				)
+			}),
+		)
+	})
+}
+
+func (v *enrichView) layoutResults(gtx C, th *material.Theme) D {
+	gtx.Constraints.Min = gtx.Constraints.Max
+	return card(gtx, func(gtx C) D {
+		gtx.Constraints.Min = gtx.Constraints.Max
+		p := v.state.plan
+		if p == nil {
+			msg := "Press Look up to see what Discogs has for the tracks with a generic or missing genre.\nNothing is written until you confirm."
+			if v.state.phase == enrichLooking {
+				msg = "Looking tracks up…"
+			}
+			return centered(gtx, th, msg)
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						labels := []string{
+							fmt.Sprintf("Matches (%d)", len(v.state.rows)),
+							fmt.Sprintf("Not matched (%d)", len(p.Skipped)+len(p.Failed)),
+						}
+						return segmented(gtx, th, v.tabs[:], labels, v.tab)
+					}),
+					layout.Flexed(1, layout.Spacer{}.Layout),
+					layout.Rigid(func(gtx C) D { return v.layoutWriteButton(gtx, th) }),
+				)
+			}),
+			vspace(12),
+			layout.Rigid(divider),
+			layout.Flexed(1, func(gtx C) D { return v.layoutList(gtx, th, p) }),
+		)
+	})
+}
+
+// layoutWriteButton writes the ticked rows; while they are written it stops
+// the run before the next file.
+func (v *enrichView) layoutWriteButton(gtx C, th *material.Theme) D {
+	n := len(v.state.ticked())
+	text := "Write tags"
+	switch {
+	case v.state.phase == enrichWriting:
+		text = "Stop"
+	case n > 0:
+		text = fmt.Sprintf("Write tags to %d files", n)
+		if !v.state.canWrite() {
+			gtx = gtx.Disabled()
+		}
+	default:
+		gtx = gtx.Disabled()
+	}
+	return button(th, &v.writeBtn, text, true)(gtx)
+}
+
+func (v *enrichView) layoutList(gtx C, th *material.Theme, p *enrich.Plan) D {
+	if v.tab == tabNotMatched {
+		rest := append(append([]enrich.Skip{}, p.Skipped...), p.Failed...)
+		if len(rest) == 0 {
+			return centered(gtx, th, "Every track looked up had a match.")
+		}
+		return material.List(th, &v.list).Layout(gtx, len(rest), func(gtx C, i int) D {
+			s := rest[i]
+			return stripedRow(gtx, i, func(gtx C) D {
+				return columnsRow(gtx, th, cell(th, enrich.Printable(s.Name), pal.Fg), cell(th, enrich.Printable(s.Reason), pal.Muted), false)
+			})
+		})
+	}
+	if len(v.state.rows) == 0 || len(v.ticks) != len(v.state.rows) {
+		return centered(gtx, th, "Nothing to update.")
+	}
+	return material.List(th, &v.list).Layout(gtx, len(v.state.rows), func(gtx C, i int) D {
+		return v.layoutRow(gtx, th, i)
+	})
+}
+
+// layoutRow is one proposed change: a tick box, the track, what would change
+// and the band; under it, the note or the reason it cannot be written.
+func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
+	r := v.state.rows[i]
+	e := r.entry
+	genre, rest := changeText(e)
+	live := v.state.phase == enrichLooked && r.blocked == ""
+	under, underColor := enrich.Printable(e.Note), pal.Muted
+	if r.blocked != "" {
+		under, underColor = "Cannot be written: "+enrich.Printable(r.blocked), pal.Error
+	}
+	tickWidth := gtx.Dp(unit.Dp(40))
+	return stripedRow(gtx, i, func(gtx C) D {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						gtx.Constraints.Min.X, gtx.Constraints.Max.X = tickWidth, tickWidth
+						if !live {
+							return D{Size: image.Pt(tickWidth, 0)}
+						}
+						return material.CheckBox(th, &v.ticks[i], "").Layout(gtx)
+					}),
+					layout.Flexed(4, cell(th, enrich.Printable(e.Artist+" - "+e.Title), pal.Fg)),
+					hspace(12),
+					layout.Flexed(4, func(gtx C) D {
+						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								if genre == "" {
+									return D{}
+								}
+								gtx.Constraints.Min.X = 0
+								if len(e.OtherStyles) == 0 || !live {
+									return cell(th, genre, pal.Fg)(gtx)
+								}
+								// More than one style: the genre is a button that moves to the next.
+								return material.Clickable(gtx, &v.styleBtns[i], cell(th, genre+"  ▾", pal.Accent))
+							}),
+							hspace(10),
+							layout.Flexed(1, cell(th, rest, pal.Muted)),
+						)
+					}),
+					hspace(12),
+					layout.Rigid(func(gtx C) D {
+						w := gtx.Dp(unit.Dp(70))
+						gtx.Constraints.Min.X, gtx.Constraints.Max.X = w, w
+						c := pal.Muted
+						if e.Band == enrich.BandStrong {
+							c = pal.Success
+						}
+						return cell(th, e.Band.String(), c)(gtx)
+					}),
+				)
+			}),
+			layout.Rigid(func(gtx C) D {
+				if under == "" {
+					return D{}
+				}
+				return layout.Inset{Left: unit.Dp(40), Top: 2}.Layout(gtx, func(gtx C) D {
+					l := material.Caption(th, under)
+					l.Color = underColor
+					l.MaxLines = 2
+					return l.Layout(gtx)
+				})
+			}),
+		)
+	})
+}
+
+func (v *enrichView) layoutModal(gtx C, th *material.Theme) D {
+	if v.state.phase != enrichConfirming {
+		return D{}
+	}
+	n, medium := len(v.state.ticked()), v.state.mediumTicked()
+	body := "The values shown are written into the MP3 files. Every other tag is kept as it is. rekordbox is not changed: reload the tags there afterwards."
+	if medium > 0 {
+		body = fmt.Sprintf("%d of them are medium matches you ticked. ", medium) + body
+	}
+	return modal(gtx, &v.scrim, &v.sink, func(gtx C) D {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				l := material.H6(th, fmt.Sprintf("Write tags to %d files?", n))
+				l.Font.Weight = font.SemiBold
+				return l.Layout(gtx)
+			}),
+			vspace(10),
+			layout.Rigid(label(th, body, pal.Fg)),
+			vspace(18),
+			layout.Rigid(func(gtx C) D {
+				return layout.Flex{}.Layout(gtx,
+					layout.Flexed(1, layout.Spacer{}.Layout),
+					layout.Rigid(button(th, &v.cancelBtn, "Cancel", false)),
+					hspace(8),
+					layout.Rigid(button(th, &v.confirmBtn, "Write tags", true)),
+				)
+			}),
+		)
+	})
+}
