@@ -182,8 +182,9 @@ token.
 cd /path/to/collection
 export DISCOGS_TOKEN=...                                  # never commit this
 
-# 1. A small dry run: 50 tracks, genres only. No tag and no review file is
-#    written; the lookups are saved in the cache next to the XML.
+# 1. A small dry run: genres only, stopping at 50 tracks with an update. No tag
+#    and no review file is written; the lookups are saved in the cache next to
+#    the XML.
 dj enrich --dry-run --fields genre --limit 50
 
 # 2. Read the table: the matches, and the files under WOULD NOT BE WRITTEN.
@@ -309,7 +310,7 @@ away typed-ahead input either.
 | `--music` | `music` | music folder |
 | `--fields` | `genre,label,year` | the fields to work on; `--fields genre` for genres alone |
 | `--folder` | none | only tracks under this folder |
-| `--limit` | `0` | look at no more than this many tracks (0 = all; a negative number is an error) |
+| `--limit` | `0` | stop once this many tracks have an update proposed; tracks that are already complete or have no usable match do not count (0 = no limit; a negative number is an error) |
 | `--dry-run` | off | show what would be written; write no tag and no review file |
 | `--review` | none | review CSV: written when it does not exist, applied when it does |
 | `--yes` | off | skip the yes-or-no prompt (edited review rows are still asked about) |

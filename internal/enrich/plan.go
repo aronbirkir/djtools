@@ -215,10 +215,23 @@ func (s FieldSet) needsWork(f Fields) bool {
 // row. When the
 // source rejects the credentials it returns ErrUnauthorized and no plan.
 func Build(ctx context.Context, tracks []Track, src Source, fields FieldSet, progress func(Progress)) (*Plan, error) {
+	return BuildUpTo(ctx, tracks, src, fields, 0, progress)
+}
+
+// BuildUpTo is Build that stops once limit tracks have been proposed an
+// update; 0 means no limit. Only a track that ends up in Entries counts: one
+// that is already complete, or was skipped or failed, does not, so a track
+// the library still calls generic after its file was written, and one that
+// never matches, cannot use the limit up run after run. The tracks after the
+// last one counted are not read and not reported to progress.
+func BuildUpTo(ctx context.Context, tracks []Track, src Source, fields FieldSet, limit int, progress func(Progress)) (*Plan, error) {
 	p := &Plan{Fields: fields}
 	defer p.sort() // on every way out, so a partial plan is ordered too
 	failedInARow := 0
 	for i, t := range tracks {
+		if limit > 0 && len(p.Entries) >= limit {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return p, err
 		}

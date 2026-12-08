@@ -134,7 +134,12 @@ config file, and not read at all when a review file is applied.
 - `--yes`: skips the yes-or-no confirmation. A review file with edited rows is
   confirmed another way, which `--yes` does not skip: the number of edited rows must
   be typed.
-- `--limit` below 0 is a usage error.
+- `--limit N`: stop once N tracks have an update proposed (strong or medium). A
+  track that is already complete in its file, or that is skipped or fails, does not
+  count. The library goes on calling a track generic after its file was written,
+  until rekordbox reloads the tags, and a track with no match stays unmatched: if
+  those counted, every limited run would see the same tracks. Below 0 is a usage
+  error.
 
 - `--musicbrainz`: also ask MusicBrainz when Discogs has no usable match. Off by
   default: in the first real run (2026-11-30) its recording search returned no genres

@@ -64,7 +64,7 @@ func parseFlags(args []string, stderr io.Writer) (cfg config, code int, ok bool)
 	fs.StringVar(&cfg.xmlPath, "xml", "rekordbox.xml", "rekordbox XML export")
 	fs.StringVar(&cfg.musicDir, "music", "music", "music folder")
 	fs.StringVar(&cfg.folder, flagFolder, "", "only tracks under this folder")
-	fs.IntVar(&cfg.limit, flagLimit, 0, "look at no more than this many tracks; counts the tracks selected from the XML, before their files are read (0 means all)")
+	fs.IntVar(&cfg.limit, flagLimit, 0, "stop once this many tracks have an update proposed; tracks that are already complete or have no usable match do not count (0 means no limit)")
 	fs.BoolVar(&cfg.dryRun, flagDryRun, false, "show what would be written, change nothing: no tag, and no review file")
 	fs.BoolVar(&cfg.yes, flagYes, false, "skip the confirmation prompt; it is still asked when a review file has rows whose values were changed")
 	fs.StringVar(&cfg.reviewPath, flagReview, "",
@@ -211,6 +211,9 @@ const (
 	// msgFields opens the list of fields the run works on, in the first line
 	// of stdout.
 	msgFields = "fields"
+	// msgStoppingAt follows the count of tracks in that line when --limit is
+	// given; its number is the limit.
+	msgStoppingAt = "stopping at %d with an update"
 	// msgNoLookup follows the number of tracks dealt with without a lookup.
 	msgNoLookup = "needed no lookup"
 	// msgPace follows a source's name in the pace note and takes its interval;
@@ -400,10 +403,11 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 
 	noteNoneUnderMusic(stderr, coll, musicDir)
 	tracks := Select(coll, musicDir, rekordbox.CurrentHost(), folder, cfg.fields)
-	if cfg.limit > 0 && len(tracks) > cfg.limit {
-		tracks = tracks[:cfg.limit]
+	if cfg.limit > 0 {
+		fmt.Fprintf(stdout, "%d tracks to look up, "+msgStoppingAt+" (%s: %s)\n", len(tracks), cfg.limit, msgFields, cfg.fields)
+	} else {
+		fmt.Fprintf(stdout, "%d tracks to look up (%s: %s)\n", len(tracks), msgFields, cfg.fields)
 	}
-	fmt.Fprintf(stdout, "%d tracks to look up (%s: %s)\n", len(tracks), msgFields, cfg.fields)
 
 	// Said as it happens: the summary may be a long way off.
 	sw, _ := src.(switcher)
@@ -414,7 +418,7 @@ func lookupRun(ctx context.Context, cfg config, src Source, stdout, stderr io.Wr
 		fmt.Fprintln(stderr, note)
 	}
 	printer := &progressPrinter{w: stderr, verbose: cfg.verbose}
-	plan, err := Build(ctx, tracks, src, cfg.fields, printer.track)
+	plan, err := BuildUpTo(ctx, tracks, src, cfg.fields, cfg.limit, printer.track)
 	printer.finish()
 	if plan != nil {
 		plan.Refused = refusals(plan.Entries, musicDir)
