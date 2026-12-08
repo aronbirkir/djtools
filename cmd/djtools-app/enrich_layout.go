@@ -7,6 +7,7 @@ import (
 	"gioui.org/font"
 	"gioui.org/layout"
 	"gioui.org/unit"
+	"gioui.org/widget"
 	"gioui.org/widget/material"
 
 	"github.com/aronbirkir/djtools/internal/enrich"
@@ -219,8 +220,10 @@ func (v *enrichView) layoutList(gtx C, th *material.Theme, p *enrich.Plan) D {
 	})
 }
 
-// layoutRow is one proposed change: a tick box, the track, what would change
-// and the band; under it, the note or the reason it cannot be written.
+// layoutRow is one proposed change: a tick box, a Play button, the track,
+// what would change and the band. Under it come the styles to choose from,
+// when the release offered more than one, and the note or the reason the row
+// cannot be written.
 func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
 	r := v.state.rows[i]
 	e := r.entry
@@ -231,6 +234,8 @@ func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
 		under, underColor = "Cannot be written: "+enrich.Printable(r.blocked), pal.Error
 	}
 	tickWidth := gtx.Dp(unit.Dp(40))
+	indent := unit.Dp(40)
+	playing := v.isPlaying(e.Path)
 	return stripedRow(gtx, i, func(gtx C) D {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
@@ -247,6 +252,29 @@ func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
 						}
 						return material.CheckBox(th, &v.ticks[i], "").Layout(gtx)
 					}),
+					layout.Rigid(func(gtx C) D {
+						if !v.player.Available() {
+							return D{}
+						}
+						if v.state.phase != enrichLooked {
+							gtx = gtx.Disabled()
+						}
+						text := "Play"
+						if playing {
+							text = "Stop"
+						}
+						return layout.Inset{Right: 10}.Layout(gtx, func(gtx C) D {
+							return chip(gtx, th, &v.playBtns[i], text, playing)
+						})
+					}),
+					layout.Rigid(func(gtx C) D {
+						if !playing {
+							return D{}
+						}
+						return layout.Inset{Right: 10}.Layout(gtx, func(gtx C) D {
+							return chip(gtx, th, &v.skipBtn, fmt.Sprintf("+%ds", skipSeconds), false)
+						})
+					}),
 					layout.Flexed(4, cell(th, enrich.Printable(e.Artist+" - "+e.Title), pal.Fg)),
 					hspace(12),
 					layout.Flexed(4, func(gtx C) D {
@@ -256,11 +284,7 @@ func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
 									return D{}
 								}
 								gtx.Constraints.Min.X = 0
-								if len(e.OtherStyles) == 0 || !live {
-									return cell(th, genre, pal.Fg)(gtx)
-								}
-								// More than one style: the genre is a button that moves to the next.
-								return material.Clickable(gtx, &v.styleBtns[i], cell(th, genre+"  ▾", pal.Accent))
+								return cell(th, genre, pal.Fg)(gtx)
 							}),
 							hspace(10),
 							layout.Flexed(1, cell(th, rest, pal.Muted)),
@@ -279,10 +303,30 @@ func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
 				)
 			}),
 			layout.Rigid(func(gtx C) D {
+				// One style is no choice.
+				if len(r.styles) < 2 || r.blocked != "" || len(v.styleBtns[i]) != len(r.styles) {
+					return D{}
+				}
+				if !live {
+					gtx = gtx.Disabled()
+				}
+				chips := []layout.FlexChild{layout.Rigid(label(th, "Genre:", pal.Muted)), hspace(8)}
+				for j, style := range r.styles {
+					chips = append(chips, layout.Rigid(func(gtx C) D {
+						return layout.Inset{Right: 6}.Layout(gtx, func(gtx C) D {
+							return chip(gtx, th, &v.styleBtns[i][j], enrich.Printable(style), style == e.New.Genre)
+						})
+					}))
+				}
+				return layout.Inset{Left: indent, Top: 6}.Layout(gtx, func(gtx C) D {
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx, chips...)
+				})
+			}),
+			layout.Rigid(func(gtx C) D {
 				if under == "" {
 					return D{}
 				}
-				return layout.Inset{Left: unit.Dp(40), Top: 2}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: indent, Top: 2}.Layout(gtx, func(gtx C) D {
 					l := material.Caption(th, under)
 					l.Color = underColor
 					l.MaxLines = 2
@@ -290,6 +334,29 @@ func (v *enrichView) layoutRow(gtx C, th *material.Theme, i int) D {
 				})
 			}),
 		)
+	})
+}
+
+// chip is a small button in a row: a style to choose, or Play. on marks the
+// one chosen, or the one in use.
+func chip(gtx C, th *material.Theme, click *widget.Clickable, text string, on bool) D {
+	return material.Clickable(gtx, click, func(gtx C) D {
+		gtx.Constraints.Min.X = 0
+		bg, fg := pal.Surface2, pal.Fg
+		if on {
+			bg, fg = pal.Accent, rgb(0xffffff)
+		}
+		return widget.Border{Color: pal.Border, CornerRadius: unit.Dp(6), Width: unit.Dp(1)}.Layout(gtx, func(gtx C) D {
+			return layout.Background{}.Layout(gtx, rounded(bg, 6), func(gtx C) D {
+				return layout.Inset{Top: 5, Bottom: 2, Left: 9, Right: 9}.Layout(gtx, func(gtx C) D {
+					l := material.Body2(th, text)
+					l.TextSize = unit.Sp(13)
+					l.Color = fg
+					l.MaxLines = 1
+					return l.Layout(gtx)
+				})
+			})
+		})
 	})
 }
 

@@ -15,11 +15,79 @@ import (
 	"github.com/aronbirkir/djtools/internal/enrich"
 )
 
+// fakePlayer is a player that plays nothing and remembers what it was asked.
+type fakePlayer struct {
+	path    string // what is playing; "" when nothing is
+	err     error  // every Play fails with this
+	skipped float64
+}
+
+func (p *fakePlayer) Available() bool { return true }
+func (p *fakePlayer) Play(path string) error {
+	if p.err != nil {
+		return p.err
+	}
+	p.path = path
+	return nil
+}
+func (p *fakePlayer) Stop()          { p.path = "" }
+func (p *fakePlayer) Skip(s float64) { p.skipped += s }
+func (p *fakePlayer) Playing() bool  { return p.path != "" }
+
 func testEnrichView() *enrichView {
 	return &enrichView{
-		paths: func() (string, string) { return "/d/rekordbox.xml", "/d/music" },
-		store: &memoryStore{},
-		list:  widget.List{List: layout.List{Axis: layout.Vertical}},
+		paths:  func() (string, string) { return "/d/rekordbox.xml", "/d/music" },
+		store:  &memoryStore{},
+		player: &fakePlayer{},
+		list:   widget.List{List: layout.List{Axis: layout.Vertical}},
+	}
+}
+
+func TestPlayStartsStopsAndFollowsTheList(t *testing.T) {
+	v := testEnrichView()
+	pl := v.player.(*fakePlayer)
+	v.state.lookupDone(lookedResult(), nil)
+	v.resetRows()
+
+	v.togglePlay(0)
+	if pl.path != pathStrong || !v.isPlaying(pathStrong) || v.isPlaying(pathMedium) {
+		t.Fatalf("after Play on the first row %q is playing", pl.path)
+	}
+	// Another row takes over; the same row again stops.
+	v.togglePlay(1)
+	if pl.path != pathMedium || v.isPlaying(pathStrong) {
+		t.Errorf("after Play on the second row %q is playing", pl.path)
+	}
+	v.togglePlay(1)
+	if pl.path != "" || v.playing != "" {
+		t.Errorf("Play on the playing row did not stop it: %q", pl.path)
+	}
+	// A file that played to its end is no longer the one playing.
+	v.togglePlay(0)
+	pl.path = ""
+	if v.isPlaying(pathStrong) || v.playing != "" {
+		t.Error("a file that ended still counts as playing")
+	}
+	// A row that leaves the list takes its sound with it.
+	v.togglePlay(0)
+	v.state.askConfirm()
+	v.state.startWrite()
+	v.state.writeDone(&enrich.ApplyResult{Written: 1}, map[string]bool{pathStrong: true}, false)
+	v.resetRows()
+	if pl.path != "" || v.playing != "" {
+		t.Errorf("the written row's file is still playing: %q", pl.path)
+	}
+}
+
+func TestAFileThatCannotBePlayedSaysSo(t *testing.T) {
+	v := testEnrichView()
+	boom := errors.New("no such codec")
+	v.player.(*fakePlayer).err = boom
+	v.state.lookupDone(lookedResult(), nil)
+	v.resetRows()
+	v.togglePlay(0)
+	if msg, c := v.status(); !strings.Contains(msg, boom.Error()) || c != pal.Error || v.playing != "" {
+		t.Errorf("status = %q, playing %q", msg, v.playing)
 	}
 }
 
@@ -54,6 +122,10 @@ func TestEnrichScreenDrawsInEveryPhase(t *testing.T) {
 		draw(v)
 	}
 	v.tab = tabMatches
+	v.togglePlay(0)
+	draw(v)
+	v.state.setStyle(0, v.state.rows[0].styles[1])
+	draw(v)
 
 	v.state.askConfirm()
 	draw(v)

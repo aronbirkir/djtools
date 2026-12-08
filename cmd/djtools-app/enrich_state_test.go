@@ -76,22 +76,38 @@ func TestTickingARowAndABlockedRow(t *testing.T) {
 	}
 }
 
-func TestNextStyleGoesRoundTheOffer(t *testing.T) {
+func TestSetStyleTakesAnyOfferedStyleAndNoOther(t *testing.T) {
 	s := looked(t)
-	first := s.rows[0].entry.New.Genre
-	s.nextStyle(0)
-	second := s.rows[0].entry.New.Genre
-	if second == first || second != lookedResult().Plan.Entries[0].OtherStyles[0] {
-		t.Errorf("after one click the genre is %q", second)
+	offered := lookedResult().Plan.Entries[0].Styles()
+	if got := s.rows[0].styles; len(got) != len(offered) || got[0] != offered[0] || got[1] != offered[1] {
+		t.Fatalf("the row offers %q, want %q", got, offered)
 	}
-	s.nextStyle(0)
-	if got := s.rows[0].entry.New.Genre; got != first {
-		t.Errorf("after two clicks the genre is %q, want %q again", got, first)
+	s.setStyle(0, offered[1])
+	if got := s.rows[0].entry.New.Genre; got != offered[1] {
+		t.Errorf("after choosing %q the genre is %q", offered[1], got)
 	}
-	only := s.rows[1].entry.New.Genre
-	s.nextStyle(1)
-	if s.rows[1].entry.New.Genre != only {
-		t.Error("a row with one style changed")
+	// The choices stay in the order they came, whatever is chosen.
+	if got := s.rows[0].styles; got[0] != offered[0] || got[1] != offered[1] {
+		t.Errorf("choosing a style reordered the choices: %q", got)
+	}
+	s.setStyle(0, offered[0])
+	if got := s.rows[0].entry.New.Genre; got != offered[0] {
+		t.Errorf("choosing the first again gave %q", got)
+	}
+	s.setStyle(0, "Polka")
+	if got := s.rows[0].entry.New.Genre; got != offered[0] {
+		t.Errorf("a style that was not offered was taken: %q", got)
+	}
+	// The row that would be refused keeps its genre: it cannot be written.
+	before := s.rows[2].entry.New.Genre
+	s.setStyle(2, before)
+	if s.rows[2].entry.New.Genre != before {
+		t.Error("a blocked row changed")
+	}
+	// What is written is what was chosen.
+	s.setStyle(0, offered[1])
+	if got := s.ticked()[0].New.Genre; got != offered[1] {
+		t.Errorf("the entry to write has the genre %q, want %q", got, offered[1])
 	}
 }
 

@@ -29,6 +29,10 @@ type enrichRow struct {
 	// blocked is why this row cannot be written: the write step would refuse
 	// its file, or a write of it failed. Such a row has no tick box.
 	blocked string
+	// styles is what the genre may be: the style proposed and the others the
+	// release offered, in the order they came. It does not change when one is
+	// chosen, so the choices stay where they are on the screen.
+	styles []string
 }
 
 // enrichState is the Enrich screen minus its widgets. What may be proposed
@@ -106,7 +110,7 @@ func (s *enrichState) lookupDone(res *enrich.LookupResult, err error) {
 	rows := make([]enrichRow, 0, len(res.Plan.Entries))
 	for _, e := range res.Plan.Entries {
 		reason := refused[e.Path]
-		rows = append(rows, enrichRow{entry: e, blocked: reason, ticked: reason == "" && e.Band == enrich.BandStrong})
+		rows = append(rows, enrichRow{entry: e, blocked: reason, ticked: reason == "" && e.Band == enrich.BandStrong, styles: e.Styles()})
 	}
 	*s = enrichState{phase: enrichLooked, rows: rows, plan: res.Plan, note: lookupNote(res, err)}
 }
@@ -157,16 +161,13 @@ func (s *enrichState) setTicked(i int, on bool) {
 	s.rows[i].ticked = on
 }
 
-// nextStyle moves row i to the next style its release offered, and round.
-func (s *enrichState) nextStyle(i int) {
-	if s.phase != enrichLooked || i < 0 || i >= len(s.rows) {
+// setStyle makes style the genre row i would get. Only a style the release
+// offered is taken (Entry.WithStyle); anything else leaves the row as it is.
+func (s *enrichState) setStyle(i int, style string) {
+	if s.phase != enrichLooked || i < 0 || i >= len(s.rows) || s.rows[i].blocked != "" {
 		return
 	}
-	e := s.rows[i].entry
-	if len(e.OtherStyles) == 0 {
-		return
-	}
-	if next, ok := e.WithStyle(e.OtherStyles[0]); ok {
+	if next, ok := s.rows[i].entry.WithStyle(style); ok {
 		s.rows[i].entry = next
 	}
 }

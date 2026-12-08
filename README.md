@@ -357,11 +357,13 @@ Press Look up, read the list, tick the tracks to write, and confirm:
 - **What it works on:** the export and the music folder set on the Rekordbox Prune
   screen, an optional folder inside the music folder, and the fields ticked (genre
   by default). "Stop at" counts tracks with an update proposed, as `--limit` does.
-- **The list:** strong matches start ticked, medium ones do not. A genre followed by
-  `▾` moves to the next style Discogs offered for that release when clicked; only
-  offered styles can be chosen. A row whose file would be refused says why and
-  cannot be ticked. The Not matched tab lists the skipped tracks and the failed
-  lookups with their reasons.
+- **The list:** strong matches start ticked, medium ones do not. When Discogs
+  offered more than one style for the release, each is a button under the row:
+  the one chosen is what gets written, and nothing else can be chosen. A row whose
+  file would be refused says why and cannot be ticked. The Not matched tab lists
+  the skipped tracks and the failed lookups with their reasons.
+- **Listening:** Play on a row plays its file (macOS only), one at a time; the
+  `+30s` button beside it skips ahead, past an intro. Playing only reads the file.
 - **Writing:** the ticked rows are written after a confirmation, through the same
   write step and the same checks as the CLI. Written rows leave the list. rekordbox
   is not changed: reload the tags there to see the new values.

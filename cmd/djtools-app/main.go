@@ -59,7 +59,7 @@ func run(window *app.Window) error {
 	}
 	ui.prune = newPruneView(window, ui.cfg, home, ui.saveConfig)
 	ui.rename = newRenameView(window, ui.cfg, home, ui.saveConfig)
-	ui.enrich = newEnrichView(window, ui.cfg, home, ui.saveConfig, ui.prune.paths, newTokenStore())
+	ui.enrich = newEnrichView(window, ui.cfg, home, ui.saveConfig, ui.prune.paths, newTokenStore(), newPlayer())
 	ui.tool = ui.cfg.Tool
 	if ui.tool != toolRename && ui.tool != toolEnrich {
 		ui.tool = toolPrune

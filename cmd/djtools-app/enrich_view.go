@@ -11,10 +11,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gioui.org/app"
 	"gioui.org/io/key"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/widget"
 	"github.com/ncruces/zenity"
 
@@ -44,9 +46,20 @@ type enrichView struct {
 	tabs                               [2]widget.Clickable
 	tab                                int
 	list                               widget.List
-	// ticks and styleBtns are the widgets of state.rows, one each, in order.
+	// ticks, playBtns and styleBtns are the widgets of state.rows, in order:
+	// a tick box and a Play button each, and a button for each of the row's
+	// styles.
 	ticks     []widget.Bool
-	styleBtns []widget.Clickable
+	playBtns  []widget.Clickable
+	styleBtns [][]widget.Clickable
+	skipBtn   widget.Clickable
+
+	// player plays a row's file so it can be heard; playing is the path of
+	// the file it was last asked to play, "" when none.
+	player  player
+	playing string
+	// playMsg says that a file could not be played.
+	playMsg string
 
 	// token is the Discogs token in use. It is never shown, logged or saved
 	// in the config file: it comes from the environment or from store.
@@ -82,9 +95,10 @@ type enrichView struct {
 	wg sync.WaitGroup
 }
 
-func newEnrichView(w *app.Window, cfg Config, home string, save func(), paths func() (string, string), store tokenStore) *enrichView {
+func newEnrichView(w *app.Window, cfg Config, home string, save func(), paths func() (string, string), store tokenStore, pl player) *enrichView {
 	v := &enrichView{
 		window:  w,
+		player:  pl,
 		home:    home,
 		save:    save,
 		paths:   paths,
@@ -203,14 +217,54 @@ func (v *enrichView) stop() {
 	}
 }
 
-// resetRows makes the row widgets match state.rows again.
+// resetRows makes the row widgets match state.rows again. A file that is
+// playing and is no longer in the list is stopped.
 func (v *enrichView) resetRows() {
 	v.ticks = make([]widget.Bool, len(v.state.rows))
-	v.styleBtns = make([]widget.Clickable, len(v.state.rows))
+	v.playBtns = make([]widget.Clickable, len(v.state.rows))
+	v.styleBtns = make([][]widget.Clickable, len(v.state.rows))
+	listed := false
 	for i, r := range v.state.rows {
 		v.ticks[i].Value = r.ticked
+		v.styleBtns[i] = make([]widget.Clickable, len(r.styles))
+		listed = listed || r.entry.Path == v.playing
+	}
+	if !listed {
+		v.stopPlaying()
 	}
 	v.list.Position = layout.Position{}
+}
+
+// togglePlay plays the file of row i, or stops it when it is the one playing.
+func (v *enrichView) togglePlay(i int) {
+	path := v.state.rows[i].entry.Path
+	if v.isPlaying(path) {
+		v.stopPlaying()
+		return
+	}
+	v.playMsg = ""
+	if err := v.player.Play(path); err != nil {
+		v.playing = ""
+		v.playMsg = fmt.Sprintf("Could not play %s: %v.", enrich.Printable(filepath.Base(path)), err)
+		return
+	}
+	v.playing = path
+}
+
+func (v *enrichView) stopPlaying() {
+	if v.playing != "" {
+		v.player.Stop()
+		v.playing = ""
+	}
+}
+
+// isPlaying says whether path is the file playing now. It notices a file
+// that has played to its end.
+func (v *enrichView) isPlaying(path string) bool {
+	if v.playing != "" && !v.player.Playing() {
+		v.playing = ""
+	}
+	return v.playing != "" && v.playing == path
 }
 
 func (v *enrichView) changed() {
@@ -298,10 +352,23 @@ func (v *enrichView) update(gtx C) {
 				v.state.setTicked(i, v.ticks[i].Value)
 				v.ticks[i].Value = v.state.rows[i].ticked
 			}
-			if v.styleBtns[i].Clicked(gtx) {
-				v.state.nextStyle(i)
+			for j := range v.styleBtns[i] {
+				if v.styleBtns[i][j].Clicked(gtx) {
+					v.state.setStyle(i, v.state.rows[i].styles[j])
+				}
+			}
+			if v.playBtns[i].Clicked(gtx) {
+				v.togglePlay(i)
 			}
 		}
+		if v.skipBtn.Clicked(gtx) && v.playing != "" {
+			v.player.Skip(skipSeconds)
+		}
+	}
+	if v.playing != "" {
+		// Drawn again a little later, so that a file that played to its end
+		// loses its Stop button without waiting for a click.
+		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(500 * time.Millisecond)})
 	}
 
 	if v.focusCancel {
@@ -396,6 +463,8 @@ func (v *enrichView) write() {
 	if !ok {
 		return
 	}
+	// Nothing plays while files are replaced.
+	v.stopPlaying()
 	ctx, cancel := context.WithCancel(context.Background())
 	v.cancel = cancel
 	v.writeTotal = len(entries)
@@ -472,6 +541,9 @@ func (v *enrichView) status() (string, color.NRGBA) {
 	// answer to what was just done, also while a rejection is showing.
 	if v.tokenMsg != "" {
 		return v.tokenMsg, pal.Error
+	}
+	if v.playMsg != "" {
+		return v.playMsg, pal.Error
 	}
 	if s.tokenRejected {
 		if v.tokenFromEnv {

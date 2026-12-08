@@ -2654,3 +2654,14 @@ Left as they are:
   string holding the token lives on in any case.
 - **No test drives the screen's event handling** (`update`): Gio events are not
   simulated. The row and widget lists are covered by the draw test only.
+
+## Added after first use was discussed (2026-12-08)
+
+- **Styles as buttons.** `enrichState.nextStyle` and the one cycling button are
+  gone. A row keeps the styles its release offered in their first order
+  (`enrichRow.styles`), each is a button, and `setStyle` takes the one clicked
+  through `Entry.WithStyle`, which still refuses anything that was not offered.
+- **Play.** `player.go` is the interface; `player_darwin.go` plays through
+  AVAudioPlayer, `player_other.go` has none. Tried once by hand on a short system
+  sound: it started, reported playing, stopped, and reported the end. Not tried
+  on an MP3 from the library, and not listened to.

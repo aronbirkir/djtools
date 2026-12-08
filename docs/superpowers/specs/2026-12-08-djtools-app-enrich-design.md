@@ -84,8 +84,14 @@ styles as its genre, and refuses a value that is not among them. The app never s
 - Strong rows start ticked. Medium rows start unticked.
 - An entry whose file the write step would refuse has no tick box and shows the
   reason.
-- Clicking the new genre moves to the next style the release offered, and round
-  again. A row with one style has nothing to click.
+- Every style the release offered is a button under the row, in the order Discogs
+  gave them; the one chosen is the genre that is written. A row with one style
+  has no buttons. (First built as one button that moved to the next style; changed
+  on 2026-12-08: the choice was easy to miss, and the styles were not all in view.)
+- Play on a row plays its file, so the track can be heard before a style is
+  chosen: one file at a time, with a button to skip 30 seconds ahead. macOS only
+  (AVAudioPlayer through cgo); elsewhere there is no Play button. Playing only
+  reads the file, and stops when the row leaves the list or a write starts.
 - Above the list: counts of strong, medium, skipped, failed and refused. Skipped and
   failed tracks are not rows; a toggle shows them as a plain list with their
   reasons.
